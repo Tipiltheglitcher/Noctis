@@ -1,6 +1,6 @@
 {
   "name": "noctis-web",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "private": true,
   "description": "Noctis Web — Espace scolaire en ligne + portail de téléchargement PC & Android sur GitHub Pages",
   "scripts": {
@@ -9,7 +9,7 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@blockshub/pawnote-lts": "^1.6.4",
+    "@blockshub/pawnote-lts": "1.6.4",
     "dompurify": "^3.2.4",
     "jsqr": "^1.4.0",
     "lucide-react": "^0.475.0",
@@ -26,5 +26,6 @@
     "tailwindcss": "^3.4.17",
     "typescript": "^5.7.3",
     "vite": "^6.1.0"
-  }
+  },
+  "license": "GPL-3.0-or-later"
 }

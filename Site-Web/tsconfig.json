@@ -13,10 +13,20 @@
     "jsx": "react-jsx",
     "strict": true,
     "baseUrl": ".",
+    "typeRoots": ["node_modules/@types"],
+    "types": ["node"],
     "paths": {
-      "@/utils/*": ["../PC/src/utils/*"],
-      "@/*": ["src/*"],
-      "@shared/*": ["../PC/shared/*"]
+      "@/*": ["../PC/src/*"],
+      "@shared/*": ["../PC/shared/*"],
+      "@blockshub/pawnote-lts": ["node_modules/@blockshub/pawnote-lts"],
+      "@literate.ink/utilities": ["node_modules/@literate.ink/utilities"],
+      "dompurify": ["node_modules/dompurify"],
+      "jsqr": ["node_modules/jsqr"],
+      "lucide-react": ["node_modules/lucide-react"],
+      "react": ["node_modules/@types/react"],
+      "react/*": ["node_modules/@types/react/*"],
+      "react-dom": ["node_modules/@types/react-dom"],
+      "react-dom/*": ["node_modules/@types/react-dom/*"]
     }
   },
   "include": ["src"]

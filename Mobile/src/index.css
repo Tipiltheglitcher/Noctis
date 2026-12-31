@@ -156,19 +156,46 @@ body,
   text-decoration: underline;
 }
 
+.pronote-html ul,
+.pronote-html ol {
+  padding-left: 1.15rem;
+  margin: 0.35rem 0;
+}
+
+.pronote-html ul {
+  list-style-type: disc;
+}
+
+.pronote-html ol {
+  list-style-type: decimal;
+}
+
 .pronote-html strong,
-.pronote-html b {
+.pronote-html b,
+.pronote-html h1,
+.pronote-html h2,
+.pronote-html h3,
+.pronote-html h4 {
   color: #fff;
+  font-weight: 600;
 }
 
-.pronote-html span[style*='color'] {
-  color: inherit !important;
+.pronote-html hr {
+  border-color: rgba(255, 255, 255, 0.08);
+  margin: 0.7rem 0;
 }
 
-.pronote-html span[style*='background'] {
-  background: rgba(255, 255, 255, 0.08) !important;
-  padding: 0 3px;
-  border-radius: 3px;
+/* Un tableau large défile dans son cadre au lieu d'élargir tout l'écran */
+.pronote-html table {
+  display: block;
+  overflow-x: auto;
+  border-collapse: collapse;
+}
+
+.pronote-html th,
+.pronote-html td {
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  padding: 0.2rem 0.5rem;
 }
 
 .no-scrollbar::-webkit-scrollbar {

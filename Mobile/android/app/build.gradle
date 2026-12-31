@@ -1,7 +1,14 @@
 apply plugin: 'com.android.application'
 
-def noctisVersionCode = (System.getenv("NOCTIS_VERSION_CODE") ?: "10300").toInteger()
-def noctisVersionName = System.getenv("NOCTIS_VERSION_NAME") ?: "1.3.0"
+// La version vient de Mobile/package.json : un seul endroit à modifier pour une nouvelle version
+def noctisVersionName = System.getenv("NOCTIS_VERSION_NAME")
+    ?: new groovy.json.JsonSlurper().parse(file("../../package.json")).version
+def noctisVersionCode = System.getenv("NOCTIS_VERSION_CODE")?.toInteger()
+    ?: noctisVersionName.tokenize(".").collect { it.toInteger() }.with { it[0] * 10000 + it[1] * 100 + it[2] }
+
+// Clé de signature : jamais dans le dépôt, fournie par des variables d'environnement
+def noctisKeystore = System.getenv("NOCTIS_KEYSTORE_PATH")
+def hasNoctisKeystore = noctisKeystore && file(noctisKeystore).exists()
 
 android {
     namespace "com.noctis.mobile"
@@ -19,9 +26,8 @@ android {
     }
     signingConfigs {
         release {
-            def ksPath = System.getenv("NOCTIS_KEYSTORE_PATH")
-            if (ksPath != null && file(ksPath).exists()) {
-                storeFile file(ksPath)
+            if (hasNoctisKeystore) {
+                storeFile file(noctisKeystore)
                 storePassword System.getenv("NOCTIS_KEYSTORE_PASS")
                 keyAlias System.getenv("NOCTIS_KEY_ALIAS")
                 keyPassword System.getenv("NOCTIS_KEY_PASS")
@@ -32,11 +38,12 @@ android {
         release {
             minifyEnabled false
             proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'
-            def ksPath = System.getenv("NOCTIS_KEYSTORE_PATH")
-            if (ksPath != null && file(ksPath).exists()) {
+            // Sans la clé, l'APK reste non signé : signé en « debug », il ne pourrait ni mettre à jour
+            // l'application déjà installée, ni correspondre à l'empreinte SHA déclarée à Google
+            if (hasNoctisKeystore) {
                 signingConfig signingConfigs.release
             } else {
-                signingConfig signingConfigs.debug
+                logger.warn("Noctis : NOCTIS_KEYSTORE_PATH absent, l'APK de release ne sera PAS signé.")
             }
         }
     }

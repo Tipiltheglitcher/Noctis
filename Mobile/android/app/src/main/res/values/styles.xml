@@ -1,22 +1,25 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
 
-    <!-- Base application theme. -->
-    <style name="AppTheme" parent="Theme.AppCompat.Light.DarkActionBar">
-        <!-- Customize your theme here. -->
-        <item name="colorPrimary">@color/colorPrimary</item>
-        <item name="colorPrimaryDark">@color/colorPrimaryDark</item>
-        <item name="colorAccent">@color/colorAccent</item>
+    <!-- Noctis est toujours sombre : thème sombre même si le téléphone est en mode clair,
+         pour éviter tout flash blanc avant l'affichage de l'interface. -->
+    <style name="Base.AppTheme" parent="Theme.AppCompat.NoActionBar">
+        <item name="colorPrimary">@color/noctis_background</item>
+        <item name="colorPrimaryDark">@color/noctis_background</item>
+        <item name="colorAccent">@color/noctis_accent</item>
+        <item name="android:windowBackground">@color/noctis_background</item>
+        <item name="android:navigationBarColor">@color/noctis_background</item>
     </style>
 
-    <style name="AppTheme.NoActionBar" parent="Theme.AppCompat.DayNight.NoActionBar">
-        <item name="windowActionBar">false</item>
-        <item name="windowNoTitle">true</item>
-        <item name="android:background">@null</item>
+    <style name="Base.AppTheme.Launch" parent="Theme.SplashScreen">
+        <item name="windowSplashScreenBackground">@color/noctis_background</item>
+        <item name="windowSplashScreenAnimatedIcon">@drawable/ic_noctis_glyph</item>
     </style>
 
+    <style name="AppTheme" parent="Base.AppTheme" />
 
-    <style name="AppTheme.NoActionBarLaunch" parent="Theme.SplashScreen">
-        <item name="android:background">@drawable/splash</item>
-    </style>
+    <!-- Appliqué par Capacitor (BridgeActivity) une fois l'écran de démarrage passé -->
+    <style name="AppTheme.NoActionBar" parent="Base.AppTheme" />
+
+    <style name="AppTheme.NoActionBarLaunch" parent="Base.AppTheme.Launch" />
 </resources>

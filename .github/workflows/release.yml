@@ -4,9 +4,8 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Version tag (ex: v1.1.0)'
+        description: 'Tag de la version, identique à celle des package.json (ex : v1.4.0)'
         required: true
-        default: 'v1.1.0'
 
 permissions:
   contents: write
@@ -36,6 +35,7 @@ jobs:
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
         run: |
           npm run typecheck
+          npm test
           npm run dist
 
       - name: Upload Windows installer artifact
@@ -88,15 +88,12 @@ jobs:
           NOCTIS_KEY_PASS: ${{ secrets.NOCTIS_KEY_PASS }}
         run: |
           VERSION=$(node -p "require('../package.json').version")
-          IFS='.' read -r MAJ MIN PAT <<< "$VERSION"
-          export NOCTIS_VERSION_NAME="$VERSION"
-          export NOCTIS_VERSION_CODE=$((MAJ * 10000 + MIN * 100 + PAT))
           sed -i 's/\r$//' ./gradlew
           chmod +x ./gradlew
           ./gradlew assembleRelease
           mkdir -p ../release
-          APK_SRC=$(find app/build/outputs/apk/release -name "*.apk" | head -n 1)
-          cp "$APK_SRC" "../release/Noctis-${VERSION}.apk"
+          # app-release.apk n'existe que si la clé de signature a été fournie : jamais d'APK non signé publié
+          cp app/build/outputs/apk/release/app-release.apk "../release/Noctis-${VERSION}.apk"
 
       - name: Upload Android APK artifact
         uses: actions/upload-artifact@v4
@@ -121,8 +118,14 @@ jobs:
       - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
         run: |
-          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          VERSION=$(node -p "require('./PC/package.json').version")
+          if [ "$TAG" != "v$VERSION" ]; then
+            # Sinon Noctis proposerait la « mise à jour » en boucle
+            echo "::error::Le tag $TAG ne correspond pas à la version $VERSION du code."
+            exit 1
+          fi
           ls -la release-assets
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" release-assets/* --clobber

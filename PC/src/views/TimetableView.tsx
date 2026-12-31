@@ -33,6 +33,7 @@ import {
   formatDateFull,
   formatDateRelative,
   formatDurationMinutes,
+  formatRooms,
   formatTime,
   isSameDay,
   normalizeHexColor,
@@ -45,11 +46,14 @@ import {
   getMondayOfWeek,
   getNextSchoolDay,
   getPrevSchoolDay,
-  isWeekend,
+  getSchoolWeekDays,
+  toSchoolDay,
 } from '@/utils/schoolTime';
+import { LoadError } from '../components/Toast';
 
 interface TimetableViewProps {
   timetable: TimetableResponse | null;
+  error?: string | null;
   homework: HomeworkDTO[];
   selectedDate: Date;
   loading: boolean;
@@ -66,7 +70,8 @@ interface PopoverState {
   rect: { top: number; left: number; right: number; bottom: number; width: number; height: number };
 }
 
-const DAY_NAMES = ['Lundi', 'Mardi', 'Mercredi', 'Jeudi', 'Vendredi'];
+const DAY_NAMES = ['Lundi', 'Mardi', 'Mercredi', 'Jeudi', 'Vendredi', 'Samedi'];
+const NO_ITEMS: TimetableItemDTO[] = [];
 const HOUR_HEIGHT = 74;
 const POPOVER_WIDTH = 390;
 
@@ -84,6 +89,7 @@ function hexToRgba(hex: string, alpha: number): string {
 
 export const TimetableView: React.FC<TimetableViewProps> = ({
   timetable,
+  error,
   homework,
   selectedDate,
   loading,
@@ -99,8 +105,9 @@ export const TimetableView: React.FC<TimetableViewProps> = ({
   const [viewMode, setViewMode] = useState<'week' | 'day'>(() =>
     typeof window !== 'undefined' && window.innerWidth < 768 ? 'day' : defaultViewMode
   );
+  /** Contenu des séances déjà ouvertes ; `null` = rien de publié. */
   const [lessonCache, setLessonCache] = useState<Record<string, LessonDetailsDTO | null>>({});
-  const [loadingDetails, setLoadingDetails] = useState(false);
+  const [detailsError, setDetailsError] = useState<string | null>(null);
   const popoverRef = useRef<HTMLDivElement | null>(null);
 
   // Tick every 30s so active/past courses and current time line stay live
@@ -131,68 +138,41 @@ export const TimetableView: React.FC<TimetableViewProps> = ({
     };
   }, [popover]);
 
-  // Fetch rich lesson content & linked assignments when clicking a course
+  // Contenu de la séance et devoirs liés, chargés à l'ouverture d'un cours
+  const openResourceId = popover?.item.lessonResourceID;
+  const loadingDetails =
+    openResourceId !== undefined && !(openResourceId in lessonCache) && !detailsError;
   useEffect(() => {
-    const resId = popover?.item.lessonResourceID;
-    if (!resId) {
-      setLoadingDetails(false);
-      return;
-    }
-    if (resId in lessonCache) {
-      setLoadingDetails(false);
-      return;
-    }
-
-    let cancelled = false;
-    setLoadingDetails(true);
-    window.pronoteAPI.data
-      .getLessonDetails(resId)
-      .then((details) => {
-        if (!cancelled) {
-          setLessonCache((prev) => ({ ...prev, [resId]: details }));
-        }
-      })
-      .catch(() => {
-        if (!cancelled) {
-          setLessonCache((prev) => ({ ...prev, [resId]: null }));
-        }
-      })
-      .finally(() => {
-        if (!cancelled) setLoadingDetails(false);
-      });
-
+    setDetailsError(null);
+    if (!openResourceId || openResourceId in lessonCache) return;
+    let active = true;
+    window.pronoteAPI.data.getLessonDetails(openResourceId).then(
+      // Résultat gardé même si la fenêtre a été refermée entre-temps
+      (details) => setLessonCache((prev) => ({ ...prev, [openResourceId]: details })),
+      (err) => active && setDetailsError(err instanceof Error ? err.message : 'Chargement impossible.')
+    );
     return () => {
-      cancelled = true;
+      active = false;
     };
-  }, [popover?.item.lessonResourceID, lessonCache]);
+  }, [openResourceId, lessonCache]);
 
-  const effectiveDate = useMemo(
-    () => (isWeekend(selectedDate) ? getNextSchoolDay(selectedDate) : selectedDate),
-    [selectedDate]
-  );
-
+  const items = timetable?.items ?? NO_ITEMS;
+  const effectiveDate = useMemo(() => toSchoolDay(selectedDate, items), [selectedDate, items]);
   const monday = useMemo(() => getMondayOfWeek(effectiveDate), [effectiveDate]);
-
-  // Always Monday -> Friday (no Saturday / Sunday clutter!)
-  const weekDays = useMemo(() => {
-    return Array.from({ length: 5 }, (_, idx) => {
-      const d = new Date(monday);
-      d.setDate(monday.getDate() + idx);
-      return d;
-    });
-  }, [monday]);
+  // Lundi → vendredi, plus le samedi uniquement s'il y a cours
+  const weekDays = useMemo(() => getSchoolWeekDays(monday, items), [monday, items]);
 
   const { startHour, endHour } = useMemo(() => {
     let minH = 8;
     let maxH = 18;
-    for (const item of timetable?.items ?? []) {
+    for (const item of items) {
       const s = new Date(item.startDate);
       const e = new Date(item.endDate);
       minH = Math.min(minH, s.getHours());
       maxH = Math.max(maxH, e.getHours() + (e.getMinutes() > 0 ? 1 : 0));
     }
-    return { startHour: Math.max(7, minH), endHour: Math.min(21, maxH) };
-  }, [timetable]);
+    return { startHour: minH, endHour: Math.min(24, maxH) };
+  }, [items]);
 
   const hours = useMemo(
     () => Array.from({ length: endHour - startHour + 1 }, (_, i) => startHour + i),
@@ -208,7 +188,9 @@ export const TimetableView: React.FC<TimetableViewProps> = ({
 
   const shiftDay = (deltaDays: number) => {
     setPopover(null);
-    onChangeDate(deltaDays > 0 ? getNextSchoolDay(effectiveDate) : getPrevSchoolDay(effectiveDate));
+    onChangeDate(
+      deltaDays > 0 ? getNextSchoolDay(effectiveDate, items) : getPrevSchoolDay(effectiveDate, items)
+    );
   };
 
   const goToday = () => {
@@ -370,7 +352,7 @@ export const TimetableView: React.FC<TimetableViewProps> = ({
             <span className="px-2.5 py-0.5 rounded-full text-[11px] font-medium bg-emerald-500/12 text-emerald-300 border border-emerald-500/25 inline-flex items-center gap-1.5">
               <Sparkles className="w-3 h-3" />
               {autoAdvanceNote}
-              {!isWeekend(now) && !isSameDay(effectiveDate, now) && (
+              {weekDays.some((d) => isSameDay(d, now)) && !isSameDay(effectiveDate, now) && (
                 <button
                   onClick={() => onChangeDate(new Date())}
                   className="ml-1 underline underline-offset-2 text-emerald-200 hover:text-white"
@@ -453,7 +435,10 @@ export const TimetableView: React.FC<TimetableViewProps> = ({
 
       {/* Day Picker strip ONLY in Day mode (never confusingly selectable in Week mode!) */}
       {viewMode === 'day' && (
-        <div className="grid grid-cols-5 gap-1.5 shrink-0">
+        <div
+          className="grid gap-1.5 shrink-0"
+          style={{ gridTemplateColumns: `repeat(${weekDays.length}, minmax(0, 1fr))` }}
+        >
           {weekDays.map((d, idx) => {
             const active = isSameDay(d, effectiveDate);
             const isToday = isSameDay(d, now);
@@ -480,6 +465,8 @@ export const TimetableView: React.FC<TimetableViewProps> = ({
           })}
         </div>
       )}
+
+      {!timetable && error && <LoadError message={error} onRetry={() => onChangeDate(selectedDate)} />}
 
       {/* Calendar Container */}
       <div className="flex-1 min-h-0 rounded-2xl bg-[#0B0B10] border border-white/[0.06] flex flex-col overflow-hidden">
@@ -576,9 +563,7 @@ export const TimetableView: React.FC<TimetableViewProps> = ({
             {/* Day Columns */}
             {displayedDays.map((day) => {
               const isToday = isSameDay(day, now);
-              const dayItems = (timetable?.items ?? []).filter((item) =>
-                isSameDay(new Date(item.startDate), day)
-              );
+              const dayItems = items.filter((item) => isSameDay(new Date(item.startDate), day));
               const laidOut = layoutDayItems(dayItems);
               const breaks = computeDayBreaks(dayItems);
 
@@ -669,7 +654,7 @@ export const TimetableView: React.FC<TimetableViewProps> = ({
                   {/* Live Current-Time Line */}
                   {isToday && showNowLine && (
                     <div
-                      className="absolute left-0 right-0 z-25 pointer-events-none flex items-center"
+                      className="absolute left-0 right-0 z-[6] pointer-events-none flex items-center"
                       style={{
                         top: `${(nowMinutesFromStart / 60) * HOUR_HEIGHT + 14}px`,
                       }}
@@ -768,7 +753,7 @@ export const TimetableView: React.FC<TimetableViewProps> = ({
                             </span>
                             <div className="flex items-center gap-1 shrink-0">
                               {isCurrent && (
-                                <span className="px-1.5 py-0.2 rounded-full bg-emerald-400/20 text-emerald-300 border border-emerald-400/40 text-[9px] font-bold flex items-center gap-1">
+                                <span className="px-1.5 py-px rounded-full bg-emerald-400/20 text-emerald-300 border border-emerald-400/40 text-[9px] font-bold flex items-center gap-1">
                                   <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
                                   EN COURS
                                 </span>
@@ -783,7 +768,7 @@ export const TimetableView: React.FC<TimetableViewProps> = ({
                               )}
                               {item.test && !item.canceled && (
                                 <span
-                                  className={`px-1 py-0.2 rounded text-[9px] font-bold ${
+                                  className={`px-1 py-px rounded text-[9px] font-bold ${
                                     isPast
                                       ? 'bg-zinc-800 text-zinc-500'
                                       : 'bg-amber-500/20 text-amber-300'
@@ -834,7 +819,7 @@ export const TimetableView: React.FC<TimetableViewProps> = ({
                                       : 'text-zinc-300'
                                   }`}
                                 >
-                                  Salle {item.classrooms.join(', ')}
+                                  {formatRooms(item.classrooms)}
                                   {height < 76 && item.teachers[0] ? ` · ${item.teachers[0]}` : ''}
                                 </div>
                               )}
@@ -969,7 +954,7 @@ export const TimetableView: React.FC<TimetableViewProps> = ({
               {popover.item.classrooms.length > 0 && (
                 <div className="flex items-center gap-2.5 text-zinc-200">
                   <MapPin className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
-                  <span>Salle {popover.item.classrooms.join(', ')}</span>
+                  <span>{formatRooms(popover.item.classrooms)}</span>
                 </div>
               )}
               {popover.item.groups.length > 0 && (
@@ -1014,6 +999,8 @@ export const TimetableView: React.FC<TimetableViewProps> = ({
                     <div className="h-4 w-3/4 rounded bg-white/[0.05] animate-pulse" />
                     <div className="h-12 w-full rounded-xl bg-white/[0.04] animate-pulse" />
                   </div>
+                ) : detailsError ? (
+                  <p className="text-xs text-amber-200/90">{detailsError}</p>
                 ) : popoverDetails && popoverDetails.contents.length > 0 ? (
                   <div className="space-y-2.5">
                     {popoverDetails.contents.map((c) => (

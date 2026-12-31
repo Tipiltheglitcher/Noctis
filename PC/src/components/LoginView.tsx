@@ -22,23 +22,26 @@ import type {
   SecurityChallengeDTO,
   StudentProfile,
 } from '@shared/types';
+import type { LoginNotice } from '@/hooks/useSchoolData';
 import {
   decodeQRFromImageBlob,
-  decodeQRFromVideoFrame,
   parsePronoteQRText,
+  scanVideoForQR,
   type PronoteQRPayload,
 } from '@/utils/qr';
 
 interface LoginViewProps {
+  /** Pourquoi l'élève se retrouve ici : session expirée, code PIN demandé… */
+  notice?: LoginNotice | null;
   onAuthenticated: (profile: StudentProfile) => void;
 }
 
 type AuthTab = 'ent' | 'qr';
 
-export const LoginView: React.FC<LoginViewProps> = ({ onAuthenticated }) => {
+export const LoginView: React.FC<LoginViewProps> = ({ notice, onAuthenticated }) => {
   const [tab, setTab] = useState<AuthTab>('ent');
   const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(notice?.error ?? null);
   const [entStatus, setEntStatus] = useState<string | null>(null);
   const [entOpen, setEntOpen] = useState(false);
 
@@ -55,7 +58,6 @@ export const LoginView: React.FC<LoginViewProps> = ({ onAuthenticated }) => {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const pinInputRef = useRef<HTMLInputElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
-  const scanCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
 
   // Direct credentials modal
@@ -65,7 +67,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onAuthenticated }) => {
   const [credPass, setCredPass] = useState('');
 
   // Security 2FA modal
-  const [challenge, setChallenge] = useState<SecurityChallengeDTO | null>(null);
+  const [challenge, setChallenge] = useState<SecurityChallengeDTO | null>(notice?.challenge ?? null);
   const [challengePin, setChallengePin] = useState('');
   const [challengeDevice, setChallengeDevice] = useState('Noctis');
 
@@ -89,15 +91,27 @@ export const LoginView: React.FC<LoginViewProps> = ({ onAuthenticated }) => {
       }
 
       if (res.challenge?.required) {
+        setShowCredsModal(false);
         setChallenge(res.challenge);
         setError(null);
         return;
       }
 
-      setError(res.error || 'Échec de la connexion.');
+      if (!res.canceled) setError(res.error || 'Échec de la connexion.');
     },
     [onAuthenticated]
   );
+
+  /** Toute connexion passe ici : une erreur imprévue ne laisse jamais le bouton bloqué. */
+  const attempt = async (login: () => Promise<AuthResult>) => {
+    setError(null);
+    setLoading(true);
+    handleAuthResult(
+      await login().catch(
+        (err: unknown): AuthResult => ({ ok: false, error: err instanceof Error ? err.message : undefined })
+      )
+    );
+  };
 
   // Debounced school search
   useEffect(() => {
@@ -187,7 +201,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onAuthenticated }) => {
 
   useEffect(() => {
     if (!webcamActive) return;
-    let rafId = 0;
+    let stopScan = () => {};
     let cancelled = false;
 
     navigator.mediaDevices
@@ -203,30 +217,23 @@ export const LoginView: React.FC<LoginViewProps> = ({ onAuthenticated }) => {
           videoRef.current.play().catch(() => {});
         }
 
-        const tick = () => {
-          if (cancelled) return;
-          if (videoRef.current && scanCanvasRef.current) {
-            const found = decodeQRFromVideoFrame(videoRef.current, scanCanvasRef.current);
-            if (found) {
-              stopWebcam();
-              setQrPayload(found);
-              setError(null);
-              setTimeout(() => pinInputRef.current?.focus(), 60);
-              return;
-            }
-          }
-          rafId = requestAnimationFrame(tick);
-        };
-        rafId = requestAnimationFrame(tick);
+        if (!videoRef.current) return;
+        stopScan = scanVideoForQR(videoRef.current, (found) => {
+          stopWebcam();
+          setQrPayload(found);
+          setError(null);
+          setTimeout(() => pinInputRef.current?.focus(), 60);
+        });
       })
       .catch(() => {
+        if (cancelled) return;
         setWebcamActive(false);
-        setError("Impossible d'accéder à la webcam. Utilisez plutôt Ctrl+V avec une capture d'écran.");
+        setError("Impossible d'accéder à la webcam. Utilise plutôt Ctrl+V avec une capture d'écran.");
       });
 
     return () => {
       cancelled = true;
-      cancelAnimationFrame(rafId);
+      stopScan();
     };
   }, [webcamActive, stopWebcam]);
 
@@ -246,80 +253,72 @@ export const LoginView: React.FC<LoginViewProps> = ({ onAuthenticated }) => {
     url?: string;
     schoolName?: string;
   }) => {
-    setError(null);
-    setLoading(true);
     setEntOpen(true);
     setEntStatus(
       options.mode === 'url'
-        ? `Ouverture du portail de ${options.schoolName || 'votre établissement'}…`
+        ? `Ouverture du portail de ${options.schoolName || 'ton établissement'}…`
         : options.mode === 'lyceeconnecte-direct'
         ? 'Ouverture de la connexion Lycée Connecté…'
         : 'Ouverture d’ÉduConnect (Lycée Connecté)…'
     );
-    const res = await window.pronoteAPI.auth.loginENT(options);
-    handleAuthResult(res);
+    await attempt(() => window.pronoteAPI.auth.loginENT(options));
   };
 
-  const cancelEnt = async () => {
-    await window.pronoteAPI.auth.cancelENT();
-    setEntOpen(false);
-    setLoading(false);
-    setEntStatus(null);
+  const cancelEnt = () => {
+    // `loginENT` se termine alors avec `canceled` et remet l'écran en état
+    window.pronoteAPI.auth.cancelENT().catch(() => {});
   };
 
   const submitQrLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!qrPayload) {
-      setError("Importez ou collez d'abord votre QR Code PRONOTE.");
+      setError("Importe ou colle d'abord ton QR Code PRONOTE.");
       return;
     }
     if (qrPin.trim().length !== 4) {
       setError('Le code PIN doit contenir exactement 4 chiffres.');
       return;
     }
-    setError(null);
-    setLoading(true);
-    const res = await window.pronoteAPI.auth.loginQR({
-      qr: qrPayload,
-      pin: qrPin.trim(),
-    });
-    handleAuthResult(res);
+    await attempt(() => window.pronoteAPI.auth.loginQR({ qr: qrPayload, pin: qrPin.trim() }));
   };
 
   const submitDirectCredentials = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!credUrl.trim() || !credUser.trim() || !credPass) {
-      setError('Veuillez remplir tous les champs.');
+      setError('Remplis tous les champs.');
       return;
     }
-    setError(null);
-    setLoading(true);
-    const res = await window.pronoteAPI.auth.loginCredentials({
-      url: credUrl.trim(),
-      username: credUser.trim(),
-      password: credPass,
-    });
-    setShowCredsModal(false);
-    handleAuthResult(res);
+    await attempt(() =>
+      window.pronoteAPI.auth.loginCredentials({
+        url: credUrl.trim(),
+        username: credUser.trim(),
+        password: credPass,
+      })
+    );
   };
 
-  const launchDemo = async () => {
-    setError(null);
-    setLoading(true);
-    const res = await window.pronoteAPI.auth.loginDemo();
-    handleAuthResult(res);
-  };
+  const launchDemo = () => attempt(() => window.pronoteAPI.auth.loginDemo());
 
   const submitSecurityChallenge = async (e: React.FormEvent) => {
     e.preventDefault();
-    setError(null);
-    setLoading(true);
-    const res = await window.pronoteAPI.auth.completeSecurityChallenge({
-      pin: challengePin.trim() || undefined,
-      deviceName: challengeDevice.trim() || 'Noctis',
-    });
-    handleAuthResult(res);
+    await attempt(() =>
+      window.pronoteAPI.auth.completeSecurityChallenge({
+        pin: challengePin.trim() || undefined,
+        deviceName: challengeDevice.trim() || 'Noctis',
+      })
+    );
   };
+
+  const errorBanner = error && (
+    <div
+      role="alert"
+      className="px-3.5 py-2.5 rounded-xl bg-rose-500/10 border border-rose-500/25 text-rose-300 text-[12.5px] flex items-start gap-2.5"
+    >
+      <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+      <span>{error}</span>
+    </div>
+  );
+  const modalOpen = showCredsModal || challenge !== null;
 
   return (
     <div className="flex-1 overflow-y-auto obsidian-glow flex flex-col items-center justify-center p-6">
@@ -333,8 +332,8 @@ export const LoginView: React.FC<LoginViewProps> = ({ onAuthenticated }) => {
             Bienvenue sur Noctis
           </h1>
           <p className="text-[13.5px] text-zinc-400 mt-1.5">
-            Votre espace scolaire moderne sur PC — connectez-vous via{' '}
-            <span className="text-zinc-200">votre établissement / ENT</span> ou par{' '}
+            Ton espace scolaire moderne sur PC — connecte-toi via{' '}
+            <span className="text-zinc-200">ton établissement / ENT</span> ou par{' '}
             <span className="text-zinc-200">QR Code</span>.
           </p>
         </div>
@@ -377,13 +376,8 @@ export const LoginView: React.FC<LoginViewProps> = ({ onAuthenticated }) => {
           </div>
 
           <div className="p-6">
-            {/* Error Banner */}
-            {error && (
-              <div className="mb-4 px-3.5 py-2.5 rounded-xl bg-rose-500/10 border border-rose-500/25 text-rose-300 text-[12.5px] flex items-start gap-2.5">
-                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-                <span>{error}</span>
-              </div>
-            )}
+            {/* Dans une fenêtre modale, l'erreur s'affiche à l'intérieur (sinon elle est cachée derrière) */}
+            {errorBanner && !modalOpen && <div className="mb-4">{errorBanner}</div>}
 
             {/* Active ENT Progress State */}
             {entOpen && (
@@ -395,7 +389,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onAuthenticated }) => {
                       Fenêtre ENT ouverte
                     </div>
                     <div className="text-[12px] text-zinc-300 truncate">
-                      {entStatus || 'En attente de votre connexion…'}
+                      {entStatus || 'En attente de ta connexion…'}
                     </div>
                   </div>
                 </div>
@@ -414,7 +408,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onAuthenticated }) => {
               <div className="space-y-4">
                 <div>
                   <label className="block text-[12.5px] font-semibold text-zinc-200 mb-1.5">
-                    Rechercher votre lycée ou collège
+                    Recherche ton lycée ou collège
                   </label>
                   <div className="relative">
                     <Search className="w-4 h-4 text-zinc-500 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
@@ -465,7 +459,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onAuthenticated }) => {
 
                   {!searchingSchools && schoolQuery.trim().length >= 3 && schools.length === 0 && (
                     <p className="text-[12px] text-zinc-500 mt-2 px-1">
-                      Aucun établissement trouvé pour « {schoolQuery} ». Essayez avec votre ville, code postal, collez directement l'URL PRONOTE ou utilisez l'onglet QR Code.
+                      Aucun établissement trouvé pour « {schoolQuery} ». Essaie avec ta ville ou ton code postal, colle directement l'URL PRONOTE ou utilise l'onglet QR Code.
                     </p>
                   )}
                 </div>
@@ -510,7 +504,6 @@ export const LoginView: React.FC<LoginViewProps> = ({ onAuthenticated }) => {
                       muted
                       playsInline
                     />
-                    <canvas ref={scanCanvasRef} className="hidden" />
                     <div className="absolute inset-0 pointer-events-none flex items-center justify-center">
                       <div className="w-44 h-44 rounded-2xl border-2 border-accent shadow-[0_0_0_9999px_rgba(0,0,0,0.45)]" />
                     </div>
@@ -579,13 +572,13 @@ export const LoginView: React.FC<LoginViewProps> = ({ onAuthenticated }) => {
                         </div>
                         <div>
                           <div className="text-[13.5px] font-semibold text-white">
-                            Collez votre capture avec{' '}
+                            Colle ta capture avec{' '}
                             <kbd className="px-1.5 py-0.5 rounded bg-white/10 text-[11.5px] font-mono text-zinc-100">
                               Ctrl+V
                             </kbd>
                           </div>
                           <p className="text-[12px] text-zinc-400 mt-1">
-                            Faites <span className="text-zinc-300">Win+Shift+S</span> sur le QR Code PRONOTE puis collez ici, ou glissez une image.
+                            Fais <span className="text-zinc-300">Win+Shift+S</span> sur le QR Code PRONOTE puis colle ici, ou glisse une image.
                           </p>
                         </div>
                         <div className="flex items-center justify-center gap-2 pt-1">
@@ -646,8 +639,8 @@ export const LoginView: React.FC<LoginViewProps> = ({ onAuthenticated }) => {
 
                 {/* Mini Guide */}
                 <div className="p-3 rounded-xl bg-white/[0.025] border border-white/[0.05] text-[11.5px] text-zinc-400 leading-relaxed">
-                  <span className="text-zinc-200 font-medium">Comment obtenir le QR Code :</span> Sur PRONOTE Web (depuis votre ENT ou navigateur), cliquez sur l'icône{' '}
-                  <span className="text-zinc-200">QR Code</span> en haut à droite → choisissez un code à 4 chiffres → capturez le QR Code affiché.
+                  <span className="text-zinc-200 font-medium">Comment obtenir le QR Code :</span> Sur PRONOTE Web (depuis ton ENT ou navigateur), clique sur l'icône{' '}
+                  <span className="text-zinc-200">QR Code</span> en haut à droite → choisis un code à 4 chiffres → capture le QR Code affiché.
                 </div>
               </form>
             )}
@@ -702,7 +695,9 @@ export const LoginView: React.FC<LoginViewProps> = ({ onAuthenticated }) => {
               <div>
                 <label className="block text-xs text-zinc-400 mb-1">URL PRONOTE</label>
                 <input
-                  type="url"
+                  type="text"
+                  inputMode="url"
+                  spellCheck={false}
                   required
                   value={credUrl}
                   onChange={(e) => setCredUrl(e.target.value)}
@@ -731,6 +726,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onAuthenticated }) => {
                 />
               </div>
             </div>
+            {errorBanner}
             <div className="flex justify-end gap-2 pt-2">
               <button
                 type="button"
@@ -777,6 +773,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onAuthenticated }) => {
                 <input
                   type="password"
                   inputMode="numeric"
+                  autoFocus
                   maxLength={4}
                   value={challengePin}
                   onChange={(e) => setChallengePin(e.target.value.replace(/\D/g, '').slice(0, 4))}
@@ -801,10 +798,14 @@ export const LoginView: React.FC<LoginViewProps> = ({ onAuthenticated }) => {
               </div>
             )}
 
+            {errorBanner}
             <div className="flex justify-end gap-2 pt-2">
               <button
                 type="button"
-                onClick={() => setChallenge(null)}
+                onClick={() => {
+                  setChallenge(null);
+                  setError(null);
+                }}
                 className="px-4 py-2 rounded-xl bg-white/[0.06] hover:bg-white/[0.1] text-xs font-medium text-zinc-300"
               >
                 Annuler

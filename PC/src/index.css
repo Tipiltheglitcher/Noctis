@@ -202,6 +202,22 @@ body,
   font-weight: 600;
 }
 
+.pronote-html hr {
+  border-color: rgba(255, 255, 255, 0.08);
+  margin: 0.75rem 0;
+}
+
+.pronote-html table {
+  border-collapse: collapse;
+  margin: 0.5rem 0;
+}
+
+.pronote-html th,
+.pronote-html td {
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  padding: 0.25rem 0.6rem;
+}
+
 .pronote-html h1,
 .pronote-html h2,
 .pronote-html h3,
@@ -209,16 +225,6 @@ body,
   color: #ffffff;
   font-weight: 600;
   margin: 0.75rem 0 0.35rem;
-}
-
-.pronote-html span[style*='color'] {
-  color: inherit !important;
-}
-
-.pronote-html span[style*='background'] {
-  background: rgba(255, 255, 255, 0.08) !important;
-  padding: 0 3px;
-  border-radius: 3px;
 }
 
 /* Subtle ambient glow backdrop */

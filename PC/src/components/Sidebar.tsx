@@ -11,6 +11,7 @@ import {
   LogOut,
 } from 'lucide-react';
 import type { NavTab, SidebarPosition, StudentProfile } from '@shared/types';
+import { visibleTabs } from '@/utils/tabs';
 
 interface SidebarProps {
   activeTab: NavTab;
@@ -38,48 +39,17 @@ export const Sidebar: React.FC<SidebarProps> = ({
     label: string;
     icon: React.ComponentType<{ className?: string }>;
     badge?: number;
-    visible: boolean;
   }> = [
-    { id: 'dashboard', label: 'Accueil', icon: LayoutDashboard, visible: true },
-    {
-      id: 'timetable',
-      label: 'Emploi du temps',
-      icon: CalendarDays,
-      visible: profile.availableTabs.timetable,
-    },
-    {
-      id: 'homework',
-      label: 'Devoirs',
-      icon: BookCheck,
-      badge: undoneHomeworkCount,
-      visible: profile.availableTabs.homework,
-    },
-    {
-      id: 'grades',
-      label: 'Notes & Moyennes',
-      icon: Award,
-      visible: profile.availableTabs.grades,
-    },
-    {
-      id: 'attendance',
-      label: 'Vie scolaire',
-      icon: Clock3,
-      visible: profile.availableTabs.attendance,
-    },
-    {
-      id: 'messages',
-      label: 'Infos & Messages',
-      icon: MessageSquareText,
-      badge: unreadMessagesCount,
-      visible: profile.availableTabs.news || profile.availableTabs.discussions,
-    },
-    {
-      id: 'menus',
-      label: 'Cantine',
-      icon: UtensilsCrossed,
-      visible: profile.availableTabs.menus,
-    },
+    { id: 'dashboard', label: 'Accueil', icon: LayoutDashboard },
+    { id: 'timetable', label: 'Emploi du temps', icon: CalendarDays },
+    { id: 'homework', label: 'Devoirs', icon: BookCheck, badge: undoneHomeworkCount },
+    { id: 'grades', label: 'Notes & Moyennes', icon: Award },
+    { id: 'attendance', label: 'Vie scolaire', icon: Clock3 },
+    { id: 'messages', label: 'Infos & Messages', icon: MessageSquareText, badge: unreadMessagesCount },
+    { id: 'menus', label: 'Cantine', icon: UtensilsCrossed },
   ];
+
+  const available = visibleTabs(profile);
 
   const initials = profile.name
     .split(/\s+/)
@@ -103,7 +73,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
           </div>
         )}
         {navItems
-          .filter((item) => item.visible)
+          .filter((item) => available.includes(item.id))
           .map((item) => {
             const Icon = item.icon;
             const active = activeTab === item.id;

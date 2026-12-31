@@ -4,6 +4,8 @@ const config: CapacitorConfig = {
   appId: 'com.noctis.mobile',
   appName: 'Noctis',
   webDir: 'dist',
+  // Même fond que l'interface : pas d'éclair blanc le temps que la page se charge
+  backgroundColor: '#060608',
   server: {
     androidScheme: 'https',
   },

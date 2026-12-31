@@ -41,6 +41,7 @@ jobs:
         working-directory: Site-Web
         run: |
           npm ci
+          npm run typecheck
           npm run build
 
       - name: Setup Pages

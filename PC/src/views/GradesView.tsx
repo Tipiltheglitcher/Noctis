@@ -11,17 +11,21 @@ import {
   Loader2,
   Sparkles,
 } from 'lucide-react';
-import type { GradeDTO, GradesOverviewDTO, HolidayDTO, PeriodDTO } from '@shared/types';
+import type { GradesOverviewDTO, HolidayDTO, PeriodDTO } from '@shared/types';
 import {
   formatDateShort,
+  formatDecimal,
   formatGradeNumber,
   getGradeColorClass,
   normalizeHexColor,
 } from '@/utils/format';
 import { RightToDisconnectNote } from '../components/RightToDisconnectNote';
+import { LoadError } from '../components/Toast';
+import { simulateAverages, type SimulatedGrade } from '@/utils/simulator';
 
 interface GradesViewProps {
   grades: GradesOverviewDTO | null;
+  error?: string | null;
   periods: PeriodDTO[];
   selectedPeriodId: string;
   loading: boolean;
@@ -29,17 +33,9 @@ interface GradesViewProps {
   onSelectPeriod: (periodId: string) => void;
 }
 
-interface SimulatedGrade {
-  id: string;
-  subjectId: string;
-  subject: string;
-  value: number;
-  outOf: number;
-  coefficient: number;
-}
-
 export const GradesView: React.FC<GradesViewProps> = ({
   grades,
+  error,
   periods,
   selectedPeriodId,
   loading,
@@ -56,119 +52,11 @@ export const GradesView: React.FC<GradesViewProps> = ({
   const [simCoeff, setSimCoeff] = useState('1');
 
   const toggleSubject = (subjectId: string) => {
-    setExpandedSubjects((prev) => ({ ...prev, [subjectId]: prev[subjectId] === false ? true : !prev[subjectId] }));
+    // Déplié par défaut : le premier clic doit replier
+    setExpandedSubjects((prev) => ({ ...prev, [subjectId]: !(prev[subjectId] ?? true) }));
   };
 
-  // Compute subject averages including any simulated grades
-  const computed = useMemo(() => {
-    const subjects = grades?.subjectsAverages ?? [];
-    const allGrades = grades?.grades ?? [];
-
-    const bySubject = new Map<string, GradeDTO[]>();
-    for (const g of allGrades) {
-      if (!bySubject.has(g.subjectId)) bySubject.set(g.subjectId, []);
-      bySubject.get(g.subjectId)!.push(g);
-    }
-
-    const simBySubject = new Map<string, SimulatedGrade[]>();
-    for (const sg of simGrades) {
-      if (!simBySubject.has(sg.subjectId)) simBySubject.set(sg.subjectId, []);
-      simBySubject.get(sg.subjectId)!.push(sg);
-    }
-
-    const enrichedSubjects = subjects.map((sa) => {
-      const realList = bySubject.get(sa.subjectId) ?? [];
-      const sims = simBySubject.get(sa.subjectId) ?? [];
-
-      let displayAvg = sa.student;
-      if (sims.length > 0) {
-        const outOfBase = sa.outOf > 0 ? sa.outOf : 20;
-        const baseAvgOn20 =
-          sa.student !== undefined ? (sa.student / outOfBase) * 20 : undefined;
-
-        let realWeight = 0;
-        for (const g of realList) {
-          if (g.value.kind !== 0 || g.outOf <= 0) continue;
-          if (g.isBonus) continue;
-          const gradeOn20 = (g.value.points / g.outOf) * 20;
-          if (g.isOptional && baseAvgOn20 !== undefined && gradeOn20 < baseAvgOn20) continue;
-          const scaleFactor = g.isOutOf20 === false ? g.outOf / 20 : 1;
-          realWeight += Math.max(0.01, (g.coefficient || 1) * scaleFactor);
-        }
-
-        let weightedSum = 0;
-        let coeffSum = 0;
-        if (baseAvgOn20 !== undefined) {
-          // Anchor to PRONOTE's exact subject average so adding a higher grade always increases it
-          const baseWeight = realWeight > 0 ? realWeight : 1;
-          weightedSum = baseAvgOn20 * baseWeight;
-          coeffSum = baseWeight;
-        }
-        for (const sg of sims) {
-          if (sg.outOf > 0 && sg.coefficient > 0) {
-            const on20 = (sg.value / sg.outOf) * 20;
-            weightedSum += on20 * sg.coefficient;
-            coeffSum += sg.coefficient;
-          }
-        }
-        const simOn20 = coeffSum > 0 ? weightedSum / coeffSum : baseAvgOn20;
-        displayAvg =
-          simOn20 !== undefined ? Math.max(0, Math.min(outOfBase, (simOn20 / 20) * outOfBase)) : sa.student;
-      }
-
-      return {
-        ...sa,
-        grades: realList,
-        simulated: sims,
-        simulatedAverage: displayAvg,
-      };
-    });
-
-    let simulatedOverall = grades?.overallAverage;
-    if (simGrades.length > 0) {
-      if (grades?.overallAverage !== undefined) {
-        const ratedReal = enrichedSubjects.filter((s) => s.student !== undefined);
-        const newlyRated = enrichedSubjects.filter(
-          (s) => s.student === undefined && s.simulatedAverage !== undefined
-        );
-        const baseCount = Math.max(1, ratedReal.length);
-        let deltaSum = 0;
-        for (const s of ratedReal) {
-          if (s.simulatedAverage !== undefined && s.student !== undefined) {
-            const outOfBase = s.outOf > 0 ? s.outOf : 20;
-            const realOn20 = (s.student / outOfBase) * 20;
-            const simOn20 = (s.simulatedAverage / outOfBase) * 20;
-            deltaSum += simOn20 - realOn20;
-          }
-        }
-        const anchored = grades.overallAverage + deltaSum / baseCount;
-        if (newlyRated.length > 0) {
-          const extraSum = newlyRated.reduce((acc, s) => {
-            const outOfBase = s.outOf > 0 ? s.outOf : 20;
-            return acc + ((s.simulatedAverage ?? 0) / outOfBase) * 20;
-          }, 0);
-          simulatedOverall = Math.max(
-            0,
-            Math.min(20, (anchored * baseCount + extraSum) / (baseCount + newlyRated.length))
-          );
-        } else {
-          simulatedOverall = Math.max(0, Math.min(20, anchored));
-        }
-      } else {
-        const validAvgs = enrichedSubjects
-          .filter((s) => s.simulatedAverage !== undefined)
-          .map((s) => {
-            const outOfBase = s.outOf > 0 ? s.outOf : 20;
-            return ((s.simulatedAverage ?? 0) / outOfBase) * 20;
-          });
-        if (validAvgs.length > 0) {
-          simulatedOverall = validAvgs.reduce((acc, v) => acc + v, 0) / validAvgs.length;
-        }
-      }
-    }
-
-    return { enrichedSubjects, simulatedOverall };
-  }, [grades, simGrades]);
+  const computed = useMemo(() => simulateAverages(grades, simGrades), [grades, simGrades]);
 
   // SVG chart points (chronological grades normalized to /20)
   const chartPoints = useMemo(() => {
@@ -206,8 +94,8 @@ export const GradesView: React.FC<GradesViewProps> = ({
       return;
     }
     const targetSubject =
-      computed.enrichedSubjects.find((s) => s.subjectId === simSubjectId) ||
-      computed.enrichedSubjects[0];
+      computed.subjects.find((s) => s.subjectId === simSubjectId) ||
+      computed.subjects[0];
     if (!targetSubject) return;
 
     setSimGrades((prev) => [
@@ -225,9 +113,9 @@ export const GradesView: React.FC<GradesViewProps> = ({
 
   const overallDelta =
     simGrades.length > 0 &&
-    computed.simulatedOverall !== undefined &&
+    computed.overall !== undefined &&
     grades?.overallAverage !== undefined
-      ? computed.simulatedOverall - grades.overallAverage
+      ? computed.overall - grades.overallAverage
       : null;
 
   return (
@@ -238,7 +126,7 @@ export const GradesView: React.FC<GradesViewProps> = ({
           <div>
             <h1 className="text-2xl font-bold text-white tracking-tight">Notes & Moyennes</h1>
             <p className="text-xs text-zinc-400 mt-0.5">
-              Suivi de vos résultats, moyennes par matière et simulateur
+              Suivi de tes résultats, moyennes par matière et simulateur
             </p>
           </div>
           {loading && <Loader2 className="w-4 h-4 text-accent animate-spin" />}
@@ -289,12 +177,12 @@ export const GradesView: React.FC<GradesViewProps> = ({
               <div className="flex items-baseline gap-2 mt-1 tabular-nums">
                 <span
                   className={`text-4xl font-extrabold tracking-tight ${
-                    computed.simulatedOverall !== undefined
-                      ? getGradeColorClass(computed.simulatedOverall)
+                    computed.overall !== undefined
+                      ? getGradeColorClass(computed.overall)
                       : 'text-white'
                   }`}
                 >
-                  {formatGradeNumber(computed.simulatedOverall)}
+                  {formatGradeNumber(computed.overall)}
                 </span>
                 <span className="text-base text-zinc-500 font-medium">/20</span>
                 {overallDelta !== null && (
@@ -403,7 +291,7 @@ export const GradesView: React.FC<GradesViewProps> = ({
               <Sparkles className="w-4 h-4 text-accent" />
               <h2 className="text-sm font-semibold text-white">Simulateur de moyenne</h2>
               <span className="text-xs text-zinc-400">
-                (n'affecte pas vos vraies notes PRONOTE)
+                (n'affecte pas tes vraies notes PRONOTE)
               </span>
             </div>
             {simGrades.length > 0 && (
@@ -420,11 +308,11 @@ export const GradesView: React.FC<GradesViewProps> = ({
             <label className="sm:col-span-5 space-y-1">
               <span className="text-[10.5px] text-zinc-400 font-medium block">Matière</span>
               <select
-                value={simSubjectId || computed.enrichedSubjects[0]?.subjectId || ''}
+                value={simSubjectId || computed.subjects[0]?.subjectId || ''}
                 onChange={(e) => setSimSubjectId(e.target.value)}
                 className="w-full px-3 py-2 rounded-xl bg-[#09090E] border border-white/[0.08] text-xs text-white focus:border-accent/60 focus:outline-none"
               >
-                {computed.enrichedSubjects.map((s) => (
+                {computed.subjects.map((s) => (
                   <option key={s.subjectId} value={s.subjectId}>
                     {s.subject}
                   </option>
@@ -486,9 +374,11 @@ export const GradesView: React.FC<GradesViewProps> = ({
                 >
                   <span className="font-medium">{sg.subject}</span>
                   <span className="font-bold text-accent tabular-nums">
-                    {sg.value}/{sg.outOf}
+                    {formatDecimal(sg.value)}/{formatDecimal(sg.outOf)}
                   </span>
-                  <span className="text-zinc-400 text-[11px]">(coeff {sg.coefficient})</span>
+                  <span className="text-zinc-400 text-[11px]">
+                    (coeff {formatDecimal(sg.coefficient)})
+                  </span>
                   <button
                     onClick={() => setSimGrades((prev) => prev.filter((x) => x.id !== sg.id))}
                     className="text-zinc-400 hover:text-rose-400"
@@ -512,7 +402,7 @@ export const GradesView: React.FC<GradesViewProps> = ({
               : 'text-zinc-400 hover:text-zinc-200'
           }`}
         >
-          Par matière ({computed.enrichedSubjects.length})
+          Par matière ({computed.subjects.length})
         </button>
         <button
           onClick={() => setViewTab('chronological')}
@@ -528,13 +418,17 @@ export const GradesView: React.FC<GradesViewProps> = ({
 
       {/* Subject Breakdown */}
       {viewTab === 'subjects' ? (
-        computed.enrichedSubjects.length === 0 ? (
-          <div className="rounded-2xl bg-[#0D0D12] border border-white/[0.06] py-14 text-center text-sm text-zinc-500">
-            Aucune note enregistrée pour cette période.
-          </div>
+        computed.subjects.length === 0 ? (
+          error ? (
+            <LoadError message={error} onRetry={() => onSelectPeriod(selectedPeriodId)} />
+          ) : (
+            <div className="rounded-2xl bg-[#0D0D12] border border-white/[0.06] py-14 text-center text-sm text-zinc-500">
+              {loading ? 'Chargement des notes…' : 'Aucune note enregistrée pour cette période.'}
+            </div>
+          )
         ) : (
           <div className="space-y-2.5">
-            {computed.enrichedSubjects.map((sa) => {
+            {computed.subjects.map((sa) => {
               const expanded = expandedSubjects[sa.subjectId] ?? true;
               const color = normalizeHexColor(sa.backgroundColor);
               const displayAvg = sa.simulatedAverage;
@@ -621,11 +515,13 @@ export const GradesView: React.FC<GradesViewProps> = ({
                         >
                           <div className="flex items-center gap-2 text-xs text-accent">
                             <Sparkles className="w-3.5 h-3.5" />
-                            <span>Note simulée · Coeff {sg.coefficient}</span>
+                            <span>Note simulée · Coeff {formatDecimal(sg.coefficient)}</span>
                           </div>
                           <div className="font-bold text-sm text-accent tabular-nums">
-                            {sg.value}
-                            <span className="text-xs font-normal text-zinc-400">/{sg.outOf}</span>
+                            {formatDecimal(sg.value)}
+                            <span className="text-xs font-normal text-zinc-400">
+                              /{formatDecimal(sg.outOf)}
+                            </span>
                           </div>
                         </div>
                       ))}
@@ -648,7 +544,7 @@ export const GradesView: React.FC<GradesViewProps> = ({
                               )}
                               <div className="flex flex-wrap items-center gap-2.5 mt-0.5 text-[11.5px] text-zinc-500">
                                 <span>{formatDateShort(g.date)}</span>
-                                <span>Coeff {g.coefficient}</span>
+                                <span>Coeff {formatDecimal(g.coefficient)}</span>
                                 {g.average !== undefined && (
                                   <span>Classe {formatGradeNumber(g.average)}</span>
                                 )}
@@ -658,12 +554,12 @@ export const GradesView: React.FC<GradesViewProps> = ({
                                   </span>
                                 )}
                                 {g.isBonus && (
-                                  <span className="px-1.5 py-0.2 rounded bg-emerald-500/15 text-emerald-300 text-[10px]">
+                                  <span className="px-1.5 py-px rounded bg-emerald-500/15 text-emerald-300 text-[10px]">
                                     Bonus
                                   </span>
                                 )}
                                 {g.isOptional && (
-                                  <span className="px-1.5 py-0.2 rounded bg-sky-500/15 text-sky-300 text-[10px]">
+                                  <span className="px-1.5 py-px rounded bg-sky-500/15 text-sky-300 text-[10px]">
                                     Facultatif
                                   </span>
                                 )}
@@ -734,7 +630,7 @@ export const GradesView: React.FC<GradesViewProps> = ({
                       <span className="text-[11px] text-zinc-500">{formatDateShort(g.date)}</span>
                     </div>
                     <div className="text-xs text-zinc-400 mt-0.5 truncate">
-                      {g.comment || 'Évaluation'} · Coeff {g.coefficient}
+                      {g.comment || 'Évaluation'} · Coeff {formatDecimal(g.coefficient)}
                       {g.average !== undefined ? ` · Classe ${formatGradeNumber(g.average)}` : ''}
                     </div>
                   </div>

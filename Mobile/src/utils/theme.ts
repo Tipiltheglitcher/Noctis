@@ -1,4 +1,9 @@
-import type { AccentTheme, MobileSettings } from '@/types';
+import type { AccentTheme, BackgroundTheme, MobileSettings } from '@/types';
+
+export {
+  applyThemeToDocument as applyMobileThemeToDocument,
+  resolveAccentHex as resolveMobileAccentHex,
+} from '../../../PC/src/utils/theme';
 
 export const MOBILE_ACCENT_PRESETS: Array<{ id: Exclude<AccentTheme, 'custom'>; label: string; hex: string }> = [
   { id: 'violet', label: 'Violet', hex: '#8B74FF' },
@@ -10,6 +15,15 @@ export const MOBILE_ACCENT_PRESETS: Array<{ id: Exclude<AccentTheme, 'custom'>; 
   { id: 'indigo', label: 'Indigo', hex: '#6366F1' },
   { id: 'mono', label: 'Blanc', hex: '#F4F4F5' },
 ];
+
+/** Couleur de la barre d'état Android : celle de l'en-tête (`--noctis-chrome` dans index.css). */
+export const STATUS_BAR_COLORS: Record<BackgroundTheme, string> = {
+  obsidian: '#09090D',
+  amoled: '#020203',
+  midnight: '#0A1020',
+  graphite: '#15161C',
+  aurora: '#10091E',
+};
 
 export const DEFAULT_MOBILE_SETTINGS: MobileSettings = {
   accent: 'violet',
@@ -29,34 +43,3 @@ export const DEFAULT_MOBILE_SETTINGS: MobileSettings = {
     showHomework: true,
   },
 };
-
-export function hexToRgbTriplet(hex: string): string {
-  const clean = hex.replace('#', '').trim();
-  if (clean.length === 6) {
-    const r = parseInt(clean.slice(0, 2), 16);
-    const g = parseInt(clean.slice(2, 4), 16);
-    const b = parseInt(clean.slice(4, 6), 16);
-    if (!Number.isNaN(r) && !Number.isNaN(g) && !Number.isNaN(b)) return `${r} ${g} ${b}`;
-  }
-  return '139 116 255';
-}
-
-export function resolveMobileAccentHex(settings: MobileSettings): string {
-  if (settings.accent === 'custom' && settings.customAccentHex) {
-    return settings.customAccentHex;
-  }
-  return MOBILE_ACCENT_PRESETS.find((p) => p.id === settings.accent)?.hex ?? '#8B74FF';
-}
-
-export function applyMobileThemeToDocument(settings: MobileSettings): void {
-  const root = document.documentElement;
-  const hex = resolveMobileAccentHex(settings);
-  root.style.setProperty('--accent-rgb', hexToRgbTriplet(hex));
-  root.setAttribute('data-accent', settings.accent || 'violet');
-  root.setAttribute('data-bg', settings.background || 'obsidian');
-  root.setAttribute('data-glow', settings.glowEnabled === false ? 'off' : 'on');
-  root.setAttribute('data-shape', settings.shape || 'rounded');
-  root.setAttribute('data-card-style', settings.cardStyle || 'solid');
-  root.setAttribute('data-density', settings.density || 'normal');
-  root.setAttribute('data-font-scale', settings.fontScale || 'md');
-}

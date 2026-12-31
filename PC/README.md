@@ -5,7 +5,7 @@ Application de bureau Windows (`.exe`) moderne et sombre pour **PRONOTE**, avec 
 ## Fonctionnalités
 
 - **Connexion universelle** : recherche d'établissement via l'annuaire officiel de l'Éducation nationale, connexion ENT intégrée, QR Code PRONOTE (`Win+Shift+S` + `Ctrl+V` / webcam) ou identifiants directs.
-- **Session persistante chiffrée & Mode hors ligne** : jeton chiffré localement via Windows DPAPI (`safeStorage`) et cache local persistant.
+- **Session persistante chiffrée & Mode hors ligne** : jeton et données hors ligne chiffrés localement via Windows DPAPI (`safeStorage`).
 - **Tableau de bord, Emploi du temps, Devoirs, Notes + Simulateur de moyenne, Vie scolaire, Infos & Sondages, Discussions, Cantine (Midi/Soir)**.
 - **Studio de personnalisation** : couleurs libres (HEX / sélecteur), 5 fonds sombres, formes, styles de cartes, disposition et notifications Windows.
 
@@ -14,6 +14,9 @@ Application de bureau Windows (`.exe`) moderne et sombre pour **PRONOTE**, avec 
 ```bash
 # Mode développement
 npm run dev
+
+# Tests du cœur PRONOTE et de la logique (faux serveur, sans réseau)
+npm test
 
 # Générer l'installeur Windows (Noctis-*-Setup.exe) dans release/
 npm run dist

@@ -1,75 +1,78 @@
 import { contextBridge, ipcRenderer } from 'electron';
 import type { AppSettings, PronoteAPI, UpdateProgressDTO } from '../shared/types';
 
+/** Electron préfixe les erreurs par « Error invoking remote method … » : ne garder que le message utile. */
+function invoke<T>(channel: string, ...args: unknown[]): Promise<T> {
+  return ipcRenderer.invoke(channel, ...args).catch((err: unknown) => {
+    const message = err instanceof Error ? err.message : String(err);
+    throw new Error(message.replace(/^Error invoking remote method '[^']+': (?:\w*Error: )?/, ''));
+  });
+}
+
+function subscribe<T>(channel: string, cb: (payload: T) => void): () => void {
+  const listener = (_event: Electron.IpcRendererEvent, payload: T) => cb(payload);
+  ipcRenderer.on(channel, listener);
+  return () => {
+    ipcRenderer.removeListener(channel, listener);
+  };
+}
+
 const api: PronoteAPI = {
   window: {
-    minimize: () => ipcRenderer.invoke('window:minimize'),
-    toggleMaximize: () => ipcRenderer.invoke('window:toggleMaximize'),
-    close: () => ipcRenderer.invoke('window:close'),
-    isMaximized: () => ipcRenderer.invoke('window:isMaximized'),
-    onMaximizedChange: (cb) => {
-      const listener = (_event: Electron.IpcRendererEvent, maximized: boolean) => cb(maximized);
-      ipcRenderer.on('window:maximized-changed', listener);
-      return () => ipcRenderer.removeListener('window:maximized-changed', listener);
-    },
+    minimize: () => invoke('window:minimize'),
+    toggleMaximize: () => invoke('window:toggleMaximize'),
+    close: () => invoke('window:close'),
+    isMaximized: () => invoke('window:isMaximized'),
+    onMaximizedChange: (cb) => subscribe<boolean>('window:maximized-changed', cb),
   },
   auth: {
-    restoreSession: () => ipcRenderer.invoke('auth:restore'),
-    reconnect: () => ipcRenderer.invoke('auth:reconnect'),
-    loginQR: (payload) => ipcRenderer.invoke('auth:loginQR', payload),
-    loginENT: (options) => ipcRenderer.invoke('auth:loginENT', options),
-    cancelENT: () => ipcRenderer.invoke('auth:cancelENT'),
-    loginCredentials: (payload) => ipcRenderer.invoke('auth:loginCredentials', payload),
-    loginDemo: () => ipcRenderer.invoke('auth:loginDemo'),
-    completeSecurityChallenge: (payload) => ipcRenderer.invoke('auth:completeSecurity', payload),
-    logout: () => ipcRenderer.invoke('auth:logout'),
-    searchSchools: (query) => ipcRenderer.invoke('auth:searchSchools', query),
-    onEntStatus: (cb) => {
-      const listener = (_event: Electron.IpcRendererEvent, status: string) => cb(status);
-      ipcRenderer.on('auth:ent-status', listener);
-      return () => ipcRenderer.removeListener('auth:ent-status', listener);
-    },
+    restoreSession: () => invoke('auth:restore'),
+    reconnect: () => invoke('auth:reconnect'),
+    loginQR: (payload) => invoke('auth:loginQR', payload),
+    loginENT: (options) => invoke('auth:loginENT', options),
+    cancelENT: () => invoke('auth:cancelENT'),
+    loginCredentials: (payload) => invoke('auth:loginCredentials', payload),
+    loginDemo: () => invoke('auth:loginDemo'),
+    completeSecurityChallenge: (payload) => invoke('auth:completeSecurity', payload),
+    logout: () => invoke('auth:logout'),
+    searchSchools: (query) => invoke('auth:searchSchools', query),
+    onEntStatus: (cb) => subscribe<string>('auth:ent-status', cb),
   },
   data: {
-    getProfile: () => ipcRenderer.invoke('data:getProfile'),
-    getOfflineSnapshot: () => ipcRenderer.invoke('data:getOfflineSnapshot'),
-    getMessagingDisabled: () => ipcRenderer.invoke('data:getMessagingDisabled'),
-    getTimetable: (dateISO) => ipcRenderer.invoke('data:getTimetable', dateISO),
-    getLessonDetails: (resourceId) => ipcRenderer.invoke('data:getLessonDetails', resourceId),
-    getHomework: (fromISO, toISO) => ipcRenderer.invoke('data:getHomework', fromISO, toISO),
+    getProfile: () => invoke('data:getProfile'),
+    getOfflineSnapshot: () => invoke('data:getOfflineSnapshot'),
+    getMessagingDisabled: () => invoke('data:getMessagingDisabled'),
+    getTimetable: (dateISO) => invoke('data:getTimetable', dateISO),
+    getLessonDetails: (resourceId) => invoke('data:getLessonDetails', resourceId),
+    getHomework: (fromISO, toISO) => invoke('data:getHomework', fromISO, toISO),
     setHomeworkDone: (assignmentId, done) =>
-      ipcRenderer.invoke('data:setHomeworkDone', assignmentId, done),
-    getGrades: (periodId) => ipcRenderer.invoke('data:getGrades', periodId),
-    getAttendance: (periodId) => ipcRenderer.invoke('data:getAttendance', periodId),
-    getNews: () => ipcRenderer.invoke('data:getNews'),
-    getNewsDetail: (newsId) => ipcRenderer.invoke('data:getNewsDetail', newsId),
-    markNewsRead: (newsId) => ipcRenderer.invoke('data:markNewsRead', newsId),
-    acknowledgeNews: (newsId) => ipcRenderer.invoke('data:acknowledgeNews', newsId),
-    answerSurvey: (newsId, answers) => ipcRenderer.invoke('data:answerSurvey', newsId, answers),
-    getDiscussions: () => ipcRenderer.invoke('data:getDiscussions'),
+      invoke('data:setHomeworkDone', assignmentId, done),
+    getGrades: (periodId) => invoke('data:getGrades', periodId),
+    getAttendance: (periodId) => invoke('data:getAttendance', periodId),
+    getNews: () => invoke('data:getNews'),
+    getNewsDetail: (newsId) => invoke('data:getNewsDetail', newsId),
+    markNewsRead: (newsId) => invoke('data:markNewsRead', newsId),
+    acknowledgeNews: (newsId) => invoke('data:acknowledgeNews', newsId),
+    answerSurvey: (newsId, answers) => invoke('data:answerSurvey', newsId, answers),
+    getDiscussions: () => invoke('data:getDiscussions'),
     getDiscussionMessages: (discussionId) =>
-      ipcRenderer.invoke('data:getDiscussionMessages', discussionId),
+      invoke('data:getDiscussionMessages', discussionId),
     sendDiscussionMessage: (discussionId, content) =>
-      ipcRenderer.invoke('data:sendDiscussionMessage', discussionId, content),
-    getMenus: (dateISO) => ipcRenderer.invoke('data:getMenus', dateISO),
+      invoke('data:sendDiscussionMessage', discussionId, content),
+    getMenus: (dateISO) => invoke('data:getMenus', dateISO),
   },
   system: {
-    openExternal: (url) => ipcRenderer.invoke('system:openExternal', url),
-    getSettings: () => ipcRenderer.invoke('system:getSettings'),
+    openExternal: (url) => invoke('system:openExternal', url),
+    getSettings: () => invoke('system:getSettings'),
     saveSettings: (settings: Partial<AppSettings>) =>
-      ipcRenderer.invoke('system:saveSettings', settings),
-    notify: (title, body) => ipcRenderer.invoke('system:notify', title, body),
+      invoke('system:saveSettings', settings),
+    notify: (title, body) => invoke('system:notify', title, body),
   },
   updater: {
-    getVersion: () => ipcRenderer.invoke('updater:getVersion'),
-    checkForUpdates: () => ipcRenderer.invoke('updater:check'),
-    downloadAndInstall: (downloadUrl, assetName) =>
-      ipcRenderer.invoke('updater:downloadAndInstall', downloadUrl, assetName),
-    onDownloadProgress: (cb) => {
-      const listener = (_e: Electron.IpcRendererEvent, progress: UpdateProgressDTO) => cb(progress);
-      ipcRenderer.on('updater:progress', listener);
-      return () => ipcRenderer.removeListener('updater:progress', listener);
-    },
+    getVersion: () => invoke('updater:getVersion'),
+    checkForUpdates: () => invoke('updater:check'),
+    downloadAndInstall: () => invoke('updater:downloadAndInstall'),
+    onDownloadProgress: (cb) => subscribe<UpdateProgressDTO>('updater:progress', cb),
   },
 };
 

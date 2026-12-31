@@ -8,11 +8,22 @@ import {
   AlertTriangle,
   Loader2,
 } from 'lucide-react';
-import type { AttendanceDTO, PeriodDTO } from '@shared/types';
-import { formatDateFull, formatDurationMinutes, formatTime } from '@/utils/format';
+import type { AbsenceDTO, AttendanceDTO, PeriodDTO } from '@shared/types';
+import { formatDateFull, formatDurationMinutes, formatTime, isSameDay } from '@/utils/format';
+import { LoadError } from '../components/Toast';
+
+/** « Lundi 3 mars, de 08:00 à 10:00 » ou, sur plusieurs jours, « Du lundi 3 mars (08:00) au … ». */
+function describeAbsence({ startDate, endDate }: AbsenceDTO): string {
+  if (isSameDay(new Date(startDate), new Date(endDate))) {
+    return `${formatDateFull(startDate)}, de ${formatTime(startDate)} à ${formatTime(endDate)}`;
+  }
+  const day = (iso: string) => formatDateFull(iso).toLowerCase();
+  return `Du ${day(startDate)} (${formatTime(startDate)}) au ${day(endDate)} (${formatTime(endDate)})`;
+}
 
 interface AttendanceViewProps {
   attendance: AttendanceDTO | null;
+  error?: string | null;
   periods: PeriodDTO[];
   selectedPeriodId: string;
   loading: boolean;
@@ -23,6 +34,7 @@ type Category = 'all' | 'absences' | 'delays' | 'punishments' | 'observations';
 
 export const AttendanceView: React.FC<AttendanceViewProps> = ({
   attendance,
+  error,
   periods,
   selectedPeriodId,
   loading,
@@ -78,11 +90,8 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
     },
   ];
 
-  const isEmpty =
-    (attendance?.absences.length ?? 0) === 0 &&
-    (attendance?.delays.length ?? 0) === 0 &&
-    (attendance?.punishments.length ?? 0) === 0 &&
-    (attendance?.observations.length ?? 0) === 0;
+  const isEmpty = cards.every((c) => c.count === 0);
+  const activeCard = cards.find((c) => c.id === category);
 
   return (
     <div className="p-6 lg:p-8 max-w-[1150px] mx-auto space-y-6 animate-fade-in">
@@ -139,7 +148,13 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
         })}
       </div>
 
-      {isEmpty ? (
+      {!attendance ? (
+        error ? (
+          <LoadError message={error} onRetry={() => onSelectPeriod(selectedPeriodId)} />
+        ) : (
+          <div className="py-16 text-center text-sm text-zinc-500">Chargement de la vie scolaire…</div>
+        )
+      ) : isEmpty ? (
         <div className="rounded-2xl bg-[#0D0D12] border border-white/[0.06] py-16 text-center">
           <CheckCircle2 className="w-10 h-10 text-emerald-500/70 mx-auto mb-3" />
           <p className="text-sm font-semibold text-zinc-200">Dossier exemplaire !</p>
@@ -149,6 +164,12 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
         </div>
       ) : (
         <div className="space-y-5">
+          {activeCard?.count === 0 && (
+            <div className="rounded-2xl bg-[#0D0D12] border border-white/[0.06] py-10 text-center text-sm text-zinc-500">
+              Rien à signaler dans « {activeCard.label} » sur cette période.
+            </div>
+          )}
+
           {/* Absences */}
           {(category === 'all' || category === 'absences') &&
             (attendance?.absences.length ?? 0) > 0 && (
@@ -164,8 +185,7 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
                     >
                       <div>
                         <div className="text-sm font-semibold text-white">
-                          Du {formatDateFull(a.startDate)} ({formatTime(a.startDate)}) au{' '}
-                          {formatTime(a.endDate)}
+                          {describeAbsence(a)}
                         </div>
                         <div className="text-xs text-zinc-400 mt-1">
                           {a.reason || 'Motif non renseigné'} ·{' '}
@@ -250,8 +270,12 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
                       </div>
                       <div className="text-xs text-zinc-300">
                         Par {p.giver}
+                        {p.durationMinutes > 0 ? ` · ${formatDurationMinutes(p.durationMinutes)}` : ''}
                         {p.reasons.length > 0 ? ` · ${p.reasons.join(', ')}` : ''}
                       </div>
+                      {p.circumstances && (
+                        <div className="text-xs text-zinc-400">Circonstances : {p.circumstances}</div>
+                      )}
                       {p.workToDo && (
                         <div className="text-xs text-zinc-400">Travail : {p.workToDo}</div>
                       )}

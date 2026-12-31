@@ -578,8 +578,7 @@
             </div>
             <a
               id="win-download"
-              href="https://github.com/Tipiltheglitcher/Noctis/releases/latest/download/Noctis-1.1.0-Setup.exe"
-              download
+              href="https://github.com/Tipiltheglitcher/Noctis/releases/latest"
               class="dl-btn"
             >
               Télécharger pour Windows (.exe)
@@ -606,8 +605,7 @@
             </div>
             <a
               id="apk-download"
-              href="https://github.com/Tipiltheglitcher/Noctis/releases/latest/download/Noctis-1.1.0.apk"
-              download="Noctis-1.1.0.apk"
+              href="https://github.com/Tipiltheglitcher/Noctis/releases/latest"
               class="dl-btn secondary"
             >
               Télécharger pour Android (.apk)
@@ -706,8 +704,8 @@
             <h3>Connexion ENT & QR Code universelle</h3>
             <p>
               Compatible avec tous les collèges, lycées et ENT de France (ÉduConnect, Atrium,
-              Île-de-France, Lycée Connecté…) ou en 1 scan QR Code. Ta session reste chiffrée
-              localement.
+              Île-de-France, Lycée Connecté…) ou en 1 scan QR Code. Ta session reste sur ton
+              appareil.
             </p>
           </div>
           <div class="feat">
@@ -752,7 +750,7 @@
       <section class="block" id="install">
         <div class="two-col">
           <div class="panel">
-            <h3>Dernières nouveautés (<span id="changelog-ver">v1.0.0</span>)</h3>
+            <h3>Dernières nouveautés<span id="changelog-ver"></span></h3>
             <div class="changelog-box" id="changelog-body">
               Chargement des notes de version depuis GitHub…
             </div>
@@ -813,6 +811,16 @@
           document.getElementById('win-badge').style.display = 'inline-block';
         }
 
+        /** Les notes sont en Markdown : sans ça, les « ## » et « ** » s'affichaient tels quels. */
+        function plainNotes(markdown) {
+          return markdown
+            .replace(/^#+\s*/gm, '')
+            .replace(/\*\*(.+?)\*\*/g, '$1')
+            .replace(/`([^`]+)`/g, '$1')
+            .replace(/^[-*]\s+/gm, '• ')
+            .trim();
+        }
+
         function fmtSize(bytes) {
           if (!bytes) return '';
           return ' · ' + (bytes / (1024 * 1024)).toFixed(1) + ' Mo';
@@ -824,7 +832,7 @@
           });
           if (!res.ok) throw new Error('no release');
           const data = await res.json();
-          const tag = data.tag_name || 'v1.1.0';
+          const tag = data.tag_name;
           const date = data.published_at
             ? new Date(data.published_at).toLocaleDateString('fr-FR', {
                 day: 'numeric',
@@ -835,9 +843,9 @@
 
           document.getElementById('version-label').textContent =
             `Dernière version : ${tag}${date ? ' · ' + date : ''}`;
-          document.getElementById('changelog-ver').textContent = tag;
+          document.getElementById('changelog-ver').textContent = ` (${tag})`;
           document.getElementById('changelog-body').textContent =
-            (data.body || 'Première version publique de Noctis pour Windows et Android.').trim();
+            plainNotes(data.body || '') || 'Notes de version à venir.';
 
           const assets = Array.isArray(data.assets) ? data.assets : [];
           const exe =
@@ -870,13 +878,11 @@
               'Vérification Google / VirusTotal en cours…';
           }
         } catch {
-          document.getElementById('version-label').textContent = 'Noctis v1.1.0 · Téléchargement direct';
-          const apkBtn = document.getElementById('apk-download');
-          apkBtn.href = `https://github.com/${REPO}/releases/latest/download/Noctis-1.1.0.apk`;
-          apkBtn.setAttribute('download', 'Noctis-1.1.0.apk');
-          apkBtn.textContent = 'Télécharger pour Android (.apk)';
+          // GitHub limite les requêtes par adresse IP (un lycée entier en partage une seule) :
+          // les boutons ouvrent alors la page de la dernière version
+          document.getElementById('version-label').textContent = 'Dernière version sur GitHub';
           document.getElementById('changelog-body').textContent =
-            'Téléchargement direct de Noctis pour Windows (.exe) et Android (.apk).';
+            'Ouvre la page de la dernière version sur GitHub pour lire les nouveautés.';
         }
       })();
     </script>

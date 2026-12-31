@@ -369,21 +369,42 @@ export interface AuthResult {
   offline?: boolean;
   lastSyncedAt?: string;
   invalidCredentials?: boolean;
+  /** L'élève a fermé la fenêtre de connexion : rien à signaler. */
+  canceled?: boolean;
 }
 
 export interface OfflineCacheSnapshot {
   profile: StudentProfile;
   lastSyncedAt: string;
+  /** Emplois du temps par semaine (clé : date du lundi, `AAAA-MM-JJ`). */
   timetables: Record<string, TimetableResponse>;
-  latestTimetable?: TimetableResponse | null;
   homework: HomeworkDTO[];
+  /** Notes et vie scolaire par période (clé : identifiant de période). */
   grades: Record<string, GradesOverviewDTO>;
-  latestGrades?: GradesOverviewDTO | null;
   attendance: Record<string, AttendanceDTO>;
-  latestAttendance?: AttendanceDTO | null;
   news: NewsItemDTO[];
   discussions: DiscussionSummaryDTO[];
   menus: MenuDayDTO[];
+  /** Semaine à laquelle correspondent `menus` (absente des caches antérieurs à la v1.4.0). */
+  menusWeek?: string;
+}
+
+/** Ce dont l'interface a besoin pour s'alimenter : identique sur PC (IPC), Web et Android. */
+export interface SchoolDataSource {
+  getOfflineSnapshot: () => Promise<OfflineCacheSnapshot | null>;
+  restoreSession: () => Promise<AuthResult>;
+  reconnect: () => Promise<AuthResult>;
+  logout: () => Promise<void>;
+  getMessagingDisabled: () => Promise<boolean>;
+  getTimetable: (dateISO: string) => Promise<TimetableResponse>;
+  getHomework: (fromISO: string, toISO: string) => Promise<HomeworkDTO[]>;
+  setHomeworkDone: (assignmentId: string, done: boolean) => Promise<boolean>;
+  getGrades: (periodId?: string) => Promise<GradesOverviewDTO>;
+  getAttendance: (periodId?: string) => Promise<AttendanceDTO>;
+  getNews: () => Promise<NewsItemDTO[]>;
+  markNewsRead: (newsId: string) => Promise<boolean>;
+  getDiscussions: () => Promise<DiscussionSummaryDTO[]>;
+  getMenus: (dateISO?: string) => Promise<MenuDayDTO[]>;
 }
 
 export interface UpdateInfoDTO {
@@ -467,10 +488,8 @@ export interface PronoteAPI {
   updater: {
     getVersion: () => Promise<string>;
     checkForUpdates: () => Promise<UpdateInfoDTO>;
-    downloadAndInstall: (
-      downloadUrl: string,
-      assetName: string
-    ) => Promise<{ ok: boolean; error?: string }>;
+    /** Installe la version trouvée par la dernière vérification. */
+    downloadAndInstall: () => Promise<{ ok: boolean; error?: string }>;
     onDownloadProgress: (cb: (progress: UpdateProgressDTO) => void) => () => void;
   };
 }

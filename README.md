@@ -18,9 +18,28 @@ Client scolaire open-source, rapide et en noir absolu pour **PRONOTE**, disponib
 
 ## Structure du dépôt
 
-- `PC/` : Application Windows (Electron + React + TypeScript)
-- `Mobile/` : Application Android (Capacitor + React + TypeScript)
-- `Site-Web/` : Application Noctis Web, portail de téléchargement, mentions légales et relais CORS sans état (`cloudflare-worker/worker.js`)
+- `PC/` : application Windows (Electron + React + TypeScript), et le code commun aux trois versions :
+  - `PC/shared/` : cœur PRONOTE (connexion, session, cache hors ligne, données), testé par `npm test`
+  - `PC/src/hooks/` et `PC/src/utils/` : synchronisation et logique de l'interface
+- `Mobile/` : application Android (Capacitor + React + TypeScript)
+- `Site-Web/` : Noctis Web, portail de téléchargement, mentions légales et relais CORS sans état (`cloudflare-worker/worker.js`)
+
+Corriger un bug dans `PC/shared/` ou `PC/src/hooks/` le corrige donc partout.
+
+## Publier une version
+
+```bash
+node scripts/release.mjs version 1.4.1          # numéro de version partout, puis compléter CHANGELOG.md
+cd PC && npm test && npm run dist               # PC/release/Noctis-1.4.1-Setup.exe
+```
+
+La clé de signature Android n'existe que dans les secrets GitHub : c'est GitHub qui signe l'APK.
+
+1. Envoyer le code sur `main` (met aussi à jour Noctis Web).
+2. Lancer le workflow « Build Android APK (Artifact Only) » et déposer l'APK obtenu dans `Mobile/release/`.
+3. `node scripts/release.mjs` contrôle les deux fichiers, signature comprise, puis ouvre la page « nouvelle release » de GitHub préremplie.
+
+Un APK compilé en local (`npm run build:apk`) n'est pas signé : aucun téléphone n'accepte de l'installer.
 
 ## Confidentialité & Non-affiliation
 

@@ -29,6 +29,7 @@ import {
   formatDateRelative,
   formatDurationMinutes,
   formatGradeNumber,
+  formatRooms,
   formatTime,
   getGradeColorClass,
   getGreeting,
@@ -36,22 +37,18 @@ import {
   normalizeHexColor,
   stripHtmlToPreview,
 } from '@/utils/format';
-import {
-  computeDayBreaks,
-  evaluateDayAutoAdvance,
-  getLessonTemporalState,
-  isWeekend,
-} from '@/utils/schoolTime';
+import { computeDayBreaks, evaluateDayAutoAdvance, getLessonTemporalState } from '@/utils/schoolTime';
 import { RightToDisconnectNote } from '../components/RightToDisconnectNote';
 
 interface DashboardViewProps {
   profile: StudentProfile;
+  /** Cours de la semaine en cours et de la suivante, quelle que soit la semaine consultée ailleurs. */
   timetableItems: TimetableItemDTO[];
   homework: HomeworkDTO[];
   grades: GradesOverviewDTO | null;
   news: NewsItemDTO[];
   loading: boolean;
-  messagingDisabled?: boolean;
+  isOffline?: boolean;
   layout?: DashboardLayout;
   widgets?: DashboardWidgetsConfig;
   showBreaks?: boolean;
@@ -66,6 +63,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   grades,
   news,
   loading,
+  isOffline = false,
   layout = 'bento',
   widgets = {
     showKpis: true,
@@ -85,57 +83,33 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     return () => clearInterval(id);
   }, []);
 
-  const todayLessons = useMemo(() => {
-    const today = timetableItems.filter((item) => isSameDay(new Date(item.startDate), now));
-    return today.sort((a, b) => new Date(a.startDate).getTime() - new Date(b.startDate).getTime());
-  }, [timetableItems, now]);
-
-  // Smart active day: if today's classes are finished (e.g. 15h30 >= 15h30) or it's the weekend,
-  // automatically show the next school day (jumping Friday -> Monday, skipping Sat/Sun)!
+  // Journée affichée : aujourd'hui, ou la prochaine journée de cours une fois celle-ci terminée
   const nextActiveDay = useMemo(() => {
-    const adv = evaluateDayAutoAdvance(timetableItems, now);
-    if (!adv.shouldAdvance && todayLessons.length > 0) {
-      return { label: "Aujourd'hui", subtitle: 'Vos cours de la journée', items: todayLessons };
-    }
-
-    const targetItems = timetableItems
-      .filter((i) => isSameDay(new Date(i.startDate), adv.targetDate))
-      .sort((a, b) => new Date(a.startDate).getTime() - new Date(b.startDate).getTime());
-
-    if (targetItems.length > 0) {
-      const lbl = formatDateRelative(adv.targetDate.toISOString());
-      return {
-        label: lbl.charAt(0).toUpperCase() + lbl.slice(1),
-        subtitle: adv.label || 'Prochaine journée de cours',
-        items: targetItems,
-      };
-    }
-
-    // Fallback: first upcoming non-weekend day in loaded timetable
-    const upcoming = timetableItems.filter((item) => {
-      const d = new Date(item.startDate);
-      return !isWeekend(d) && new Date(item.endDate).getTime() > now.getTime();
-    });
-    if (upcoming.length > 0) {
-      const firstDate = new Date(upcoming[0].startDate);
-      const sameDayItems = upcoming
-        .filter((i) => isSameDay(new Date(i.startDate), firstDate))
+    const itemsOn = (day: Date) =>
+      timetableItems
+        .filter((i) => isSameDay(new Date(i.startDate), day))
         .sort((a, b) => new Date(a.startDate).getTime() - new Date(b.startDate).getTime());
-      const lbl = formatDateRelative(firstDate.toISOString());
-      return {
-        label: lbl.charAt(0).toUpperCase() + lbl.slice(1),
-        subtitle: adv.label || 'Prochaine journée de cours',
-        items: sameDayItems,
-      };
-    }
 
-    const lbl = formatDateRelative(adv.targetDate.toISOString());
+    const adv = evaluateDayAutoAdvance(timetableItems, now);
+    let day = adv.targetDate;
+    let items = itemsOn(day);
+    if (items.length === 0) {
+      const next = timetableItems
+        .map((i) => new Date(i.startDate))
+        .filter((d) => d.getTime() > now.getTime())
+        .sort((a, b) => a.getTime() - b.getTime())[0];
+      if (next) {
+        day = next;
+        items = itemsOn(next);
+      }
+    }
+    const isToday = isSameDay(day, now);
     return {
-      label: adv.shouldAdvance ? lbl.charAt(0).toUpperCase() + lbl.slice(1) : "Aujourd'hui",
-      subtitle: adv.label || 'Vos cours de la journée',
-      items: [],
+      label: isToday ? "Aujourd'hui" : formatDateRelative(day.toISOString()),
+      subtitle: isToday ? 'Tes cours de la journée' : adv.label ?? 'Prochaine journée de cours',
+      items,
     };
-  }, [timetableItems, todayLessons, now]);
+  }, [timetableItems, now]);
 
   const activeDayTimeline = useMemo(() => {
     const breaks = showBreaks ? computeDayBreaks(nextActiveDay.items) : [];
@@ -162,7 +136,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     const current = active.find((c) => {
       const s = new Date(c.startDate).getTime();
       const e = new Date(c.endDate).getTime();
-      return now.getTime() >= s && now.getTime() <= e;
+      return now.getTime() >= s && now.getTime() < e;
     });
     if (current) {
       const s = new Date(current.startDate).getTime();
@@ -173,8 +147,10 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     }
     const next = active.find((c) => new Date(c.startDate).getTime() > now.getTime());
     if (next) {
-      const diffMins = Math.ceil((new Date(next.startDate).getTime() - now.getTime()) / 60_000);
-      return { mode: 'next' as const, item: next, diffMins };
+      const start = new Date(next.startDate);
+      const time = formatTime(next.startDate);
+      const when = isSameDay(start, now) ? time : `${formatDateRelative(next.startDate)}, ${time}`;
+      return { mode: 'next' as const, item: next, when };
     }
     return null;
   }, [timetableItems, now]);
@@ -240,7 +216,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 ) : (
                   <span className="text-accent flex items-center gap-1">
                     <Clock className="w-3 h-3" />
-                    Prochain cours · {formatTime(currentOrNextLesson.item.startDate)}
+                    Prochain cours · {currentOrNextLesson.when}
                   </span>
                 )}
               </div>
@@ -248,7 +224,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 {currentOrNextLesson.item.title}
               </div>
               <div className="text-[11.5px] text-zinc-400 truncate">
-                {currentOrNextLesson.item.classrooms.join(', ') || 'Salle non précisée'}
+                {formatRooms(currentOrNextLesson.item.classrooms) || 'Salle non précisée'}
                 {currentOrNextLesson.item.teachers[0]
                   ? ` · ${currentOrNextLesson.item.teachers[0]}`
                   : ''}
@@ -288,7 +264,10 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               ? `${nextActiveDay.items.filter((i) => i.canceled).length} cours annulé(s)`
               : nextActiveDay.items.length > 0
               ? `${formatTime(nextActiveDay.items[0].startDate)} – ${formatTime(
-                  nextActiveDay.items[nextActiveDay.items.length - 1].endDate
+                  nextActiveDay.items.reduce(
+                    (last, i) => (i.endDate > last ? i.endDate : last),
+                    nextActiveDay.items[0].endDate
+                  )
                 )}`
               : 'Aucun cours prévu'}
           </div>
@@ -413,8 +392,14 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           ) : nextActiveDay.items.length === 0 ? (
             <div className="flex-1 flex flex-col items-center justify-center py-10 text-center">
               <Sparkles className="w-8 h-8 text-zinc-700 mb-2" />
-              <p className="text-sm font-medium text-zinc-300">Aucun cours prévu</p>
-              <p className="text-xs text-zinc-500 mt-1">Profitez de votre temps libre !</p>
+              <p className="text-sm font-medium text-zinc-300">
+                {isOffline ? 'Emploi du temps indisponible' : 'Aucun cours prévu'}
+              </p>
+              <p className="text-xs text-zinc-500 mt-1">
+                {isOffline
+                  ? 'Il se chargera au retour de la connexion.'
+                  : 'Profite de ton temps libre !'}
+              </p>
             </div>
           ) : (
             <div className="space-y-2">
@@ -560,7 +545,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             <div className="flex items-center justify-between mb-4">
               <div>
                 <h2 className="text-[15px] font-semibold text-white">Prochains devoirs</h2>
-                <p className="text-[12px] text-zinc-500">Cochez directement ce qui est terminé</p>
+                <p className="text-[12px] text-zinc-500">Coche directement ce qui est terminé</p>
               </div>
               <button
                 onClick={() => onNavigate('homework')}
@@ -736,7 +721,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             <div className="p-3.5 rounded-xl bg-amber-500/[0.07] border border-amber-500/20 flex items-center gap-3 text-xs text-amber-200/90">
               <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
               <span>
-                Vous utilisez actuellement le <strong>Mode Démo</strong> (serveur officiel Index-Éducation). Déconnectez-vous pour lier votre compte établissement / ENT.
+                Tu utilises actuellement le <strong>Mode Démo</strong> (serveur officiel Index-Éducation). Déconnecte-toi pour lier ton compte établissement / ENT.
               </span>
             </div>
           )}

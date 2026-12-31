@@ -1,18 +1,19 @@
 import React, { useEffect, useState } from 'react';
 import { Minus, Square, Copy, X, RefreshCw, Sparkles } from 'lucide-react';
 import type { StudentProfile } from '@shared/types';
+import { formatLastSync } from '@/utils/schoolTime';
 
 interface TitleBarProps {
   profile: StudentProfile | null;
   refreshing: boolean;
-  lastUpdated: Date | null;
+  lastSyncedAt: string | null;
   onRefresh?: () => void;
 }
 
 export const TitleBar: React.FC<TitleBarProps> = ({
   profile,
   refreshing,
-  lastUpdated,
+  lastSyncedAt,
   onRefresh,
 }) => {
   const [maximized, setMaximized] = useState(false);
@@ -22,11 +23,10 @@ export const TitleBar: React.FC<TitleBarProps> = ({
     return window.pronoteAPI.window.onMaximizedChange(setMaximized);
   }, []);
 
-  const updatedLabel = lastUpdated
-    ? `Mis à jour à ${lastUpdated.toLocaleTimeString('fr-FR', {
-        hour: '2-digit',
-        minute: '2-digit',
-      })}`
+  const updatedLabel = refreshing
+    ? 'Synchronisation…'
+    : lastSyncedAt
+    ? `Mis à jour ${formatLastSync(lastSyncedAt)}`
     : null;
 
   return (

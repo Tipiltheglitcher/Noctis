@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useDeferredValue, useMemo, useState } from 'react';
 import {
   CheckCircle2,
   Circle,
@@ -10,21 +10,30 @@ import {
   Loader2,
 } from 'lucide-react';
 import type { HolidayDTO, HomeworkDTO } from '@shared/types';
+import { startOfDay } from '@shared/dates';
+import { normalizeForSearch } from '@shared/text';
 import {
   formatDateRelative,
   formatDurationMinutes,
+  htmlToText,
   normalizeHexColor,
   sanitizeHtml,
   toDateKey,
 } from '@/utils/format';
 import { RightToDisconnectNote } from '../components/RightToDisconnectNote';
+import { LoadError } from '../components/Toast';
 
 interface HomeworkViewProps {
   homework: HomeworkDTO[];
+  error?: string | null;
   loading: boolean;
   holidays?: HolidayDTO[];
   onToggleDone: (id: string, done: boolean) => void;
+  onRetry?: () => void;
 }
+
+/** « À faire » : ni coché, ni passé (même règle que le compteur du menu et de l'accueil). */
+const isTodo = (h: HomeworkDTO, today: number) => !h.done && new Date(h.deadline).getTime() >= today;
 
 type StatusFilter = 'todo' | 'done' | 'all';
 
@@ -43,13 +52,17 @@ const RETURN_KIND_LABELS: Record<number, string> = {
 
 export const HomeworkView: React.FC<HomeworkViewProps> = ({
   homework,
+  error,
   loading,
   holidays,
   onToggleDone,
+  onRetry,
 }) => {
   const [filter, setFilter] = useState<StatusFilter>('todo');
   const [subjectFilter, setSubjectFilter] = useState<string>('ALL');
   const [search, setSearch] = useState('');
+  const query = normalizeForSearch(useDeferredValue(search));
+  const today = startOfDay(new Date()).getTime();
 
   const subjects = useMemo(() => {
     const set = new Set(homework.map((h) => h.subject));
@@ -57,24 +70,20 @@ export const HomeworkView: React.FC<HomeworkViewProps> = ({
   }, [homework]);
 
   const counts = useMemo(() => {
-    const todo = homework.filter((h) => !h.done).length;
-    return { todo, done: homework.length - todo, all: homework.length };
-  }, [homework]);
+    return {
+      todo: homework.filter((h) => isTodo(h, today)).length,
+      done: homework.filter((h) => h.done).length,
+      all: homework.length,
+    };
+  }, [homework, today]);
 
   const grouped = useMemo(() => {
-    const q = search.trim().toLowerCase();
     const filtered = homework.filter((h) => {
-      if (filter === 'todo' && h.done) return false;
+      if (filter === 'todo' && !isTodo(h, today)) return false;
       if (filter === 'done' && !h.done) return false;
       if (subjectFilter !== 'ALL' && h.subject !== subjectFilter) return false;
-      if (
-        q &&
-        !h.subject.toLowerCase().includes(q) &&
-        !h.description.toLowerCase().includes(q)
-      ) {
-        return false;
-      }
-      return true;
+      // Sur le texte visible (pas les balises) et sans tenir compte des accents
+      return !query || normalizeForSearch(`${h.subject} ${htmlToText(h.description)}`).includes(query);
     });
 
     const map = new Map<string, { deadlineISO: string; items: HomeworkDTO[] }>();
@@ -89,7 +98,7 @@ export const HomeworkView: React.FC<HomeworkViewProps> = ({
     return Array.from(map.entries())
       .sort(([a], [b]) => a.localeCompare(b))
       .map(([, val]) => val);
-  }, [homework, filter, subjectFilter, search]);
+  }, [homework, filter, subjectFilter, query, today]);
 
   return (
     <div className="p-6 lg:p-8 max-w-[1100px] mx-auto space-y-6 animate-fade-in">
@@ -99,7 +108,7 @@ export const HomeworkView: React.FC<HomeworkViewProps> = ({
           <div>
             <h1 className="text-2xl font-bold text-white tracking-tight">Cahier de textes</h1>
             <p className="text-xs text-zinc-400 mt-0.5">
-              Vos devoirs des prochaines semaines, synchronisés avec PRONOTE
+              Tes devoirs des prochaines semaines, synchronisés avec PRONOTE
             </p>
           </div>
           {loading && <Loader2 className="w-4 h-4 text-accent animate-spin" />}
@@ -125,7 +134,7 @@ export const HomeworkView: React.FC<HomeworkViewProps> = ({
             >
               <span>{f.label}</span>
               <span
-                className={`text-[10.5px] px-1.5 py-0.2 rounded-full tabular-nums ${
+                className={`text-[10.5px] px-1.5 py-px rounded-full tabular-nums ${
                   filter === f.id ? 'bg-black/20 text-black' : 'bg-white/[0.07] text-zinc-300'
                 }`}
               >
@@ -166,16 +175,22 @@ export const HomeworkView: React.FC<HomeworkViewProps> = ({
       </div>
 
       {/* Grouped Homework List */}
-      {grouped.length === 0 ? (
+      {error ? (
+        <LoadError message={error} onRetry={onRetry} />
+      ) : grouped.length === 0 ? (
         <div className="rounded-2xl bg-[#0D0D12] border border-white/[0.06] py-16 text-center">
           <BookOpen className="w-10 h-10 text-zinc-700 mx-auto mb-3" />
           <p className="text-sm font-semibold text-zinc-300">
-            {filter === 'todo'
+            {loading && homework.length === 0
+              ? 'Chargement des devoirs…'
+              : filter === 'todo' && !query && subjectFilter === 'ALL'
               ? 'Aucun devoir restant !'
-              : 'Aucun devoir ne correspond à vos filtres.'}
+              : 'Aucun devoir ne correspond à tes filtres.'}
           </p>
           <p className="text-xs text-zinc-500 mt-1">
-            {filter === 'todo' ? 'Beau travail, tout est coché.' : 'Essayez un autre filtre.'}
+            {filter === 'todo' && !query && subjectFilter === 'ALL'
+              ? 'Beau travail, tout est coché.'
+              : 'Essaie un autre filtre.'}
           </p>
         </div>
       ) : (
@@ -248,10 +263,10 @@ export const HomeworkView: React.FC<HomeworkViewProps> = ({
                                   {t}
                                 </span>
                               ))}
-                              {hw.lengthMinutes && hw.lengthMinutes > 0 && (
+                              {(hw.lengthMinutes ?? 0) > 0 && (
                                 <span className="px-2 py-0.5 rounded-md bg-white/[0.05] text-[11px] text-zinc-400 inline-flex items-center gap-1">
                                   <Clock className="w-3 h-3" />
-                                  {formatDurationMinutes(hw.lengthMinutes)}
+                                  {formatDurationMinutes(hw.lengthMinutes!)}
                                 </span>
                               )}
                               {diff && (

@@ -31,10 +31,9 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({ update, onDismiss }) =
     setError(null);
     setDownloading(true);
     setProgress({ percent: 0, downloadedBytes: 0, totalBytes: update.assetSize || 0 });
-    const res = await window.pronoteAPI.updater.downloadAndInstall(
-      update.downloadUrl,
-      update.assetName
-    );
+    const res = await window.pronoteAPI.updater
+      .downloadAndInstall()
+      .catch((err: unknown) => ({ ok: false, error: err instanceof Error ? err.message : undefined }));
     if (!res.ok) {
       setDownloading(false);
       setError(res.error || 'Échec du téléchargement de la mise à jour.');
@@ -148,7 +147,13 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({ update, onDismiss }) =
                 ) : (
                   <Download className="w-3.5 h-3.5" />
                 )}
-                <span>{downloading ? 'Téléchargement…' : 'Télécharger & installer'}</span>
+                <span>
+                  {downloading
+                    ? 'Téléchargement…'
+                    : update.downloadUrl
+                    ? 'Télécharger & installer'
+                    : 'Voir la version'}
+                </span>
               </button>
             </div>
           </div>

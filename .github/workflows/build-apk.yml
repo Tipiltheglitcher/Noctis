@@ -48,15 +48,12 @@ jobs:
           NOCTIS_KEY_PASS: ${{ secrets.NOCTIS_KEY_PASS }}
         run: |
           VERSION=$(node -p "require('../package.json').version")
-          IFS='.' read -r MAJ MIN PAT <<< "$VERSION"
-          export NOCTIS_VERSION_NAME="$VERSION"
-          export NOCTIS_VERSION_CODE=$((MAJ * 10000 + MIN * 100 + PAT))
           sed -i 's/\r$//' ./gradlew
           chmod +x ./gradlew
           ./gradlew assembleRelease
           mkdir -p ../release
-          APK_SRC=$(find app/build/outputs/apk/release -name "*.apk" | head -n 1)
-          cp "$APK_SRC" "../release/Noctis-${VERSION}.apk"
+          # app-release.apk n'existe que si la clé de signature a été fournie : jamais d'APK non signé publié
+          cp app/build/outputs/apk/release/app-release.apk "../release/Noctis-${VERSION}.apk"
 
       - name: Upload Android APK artifact
         uses: actions/upload-artifact@v4

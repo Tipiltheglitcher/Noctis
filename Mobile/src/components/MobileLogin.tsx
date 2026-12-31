@@ -11,6 +11,7 @@ import {
   Loader2,
   ArrowRight,
   ShieldCheck,
+  KeyRound,
   X,
   School,
 } from 'lucide-react';
@@ -22,17 +23,21 @@ import {
   type SecurityChallengeDTO,
   type StudentProfile,
 } from '@/types';
+import type { LoginNotice } from '../../../PC/src/hooks/useSchoolData';
 import { mobilePronote } from '@/services/pronote';
-import { decodeQRFromBlob, decodeQRFromVideo, type PronoteQRPayload } from '@/utils/qr';
+import { useBackHandler } from '@/utils/backButton';
+import { decodeQRFromImageBlob, scanVideoForQR, type PronoteQRPayload } from '@/utils/qr';
 
 interface MobileLoginProps {
+  /** Pourquoi l'élève se retrouve ici : session expirée, code PIN demandé… */
+  notice?: LoginNotice | null;
   onAuthenticated: (profile: StudentProfile) => void;
 }
 
-export const MobileLogin: React.FC<MobileLoginProps> = ({ onAuthenticated }) => {
+export const MobileLogin: React.FC<MobileLoginProps> = ({ notice, onAuthenticated }) => {
   const [tab, setTab] = useState<'ent' | 'qr'>('ent');
   const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(notice?.error ?? null);
 
   // School search
   const [schoolQuery, setSchoolQuery] = useState('');
@@ -45,12 +50,22 @@ export const MobileLogin: React.FC<MobileLoginProps> = ({ onAuthenticated }) => 
   const [cameraActive, setCameraActive] = useState(false);
   const fileRef = useRef<HTMLInputElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
 
   // 2FA
-  const [challenge, setChallenge] = useState<SecurityChallengeDTO | null>(null);
+  const [challenge, setChallenge] = useState<SecurityChallengeDTO | null>(notice?.challenge ?? null);
   const [challengePin, setChallengePin] = useState('');
+
+  // Identifiants directs (établissements sans ENT)
+  const [credentialsOpen, setCredentialsOpen] = useState(false);
+  const [credentials, setCredentials] = useState({ url: '', username: '', password: '' });
+
+  const closeModals = () => {
+    setChallenge(null);
+    setCredentialsOpen(false);
+    setError(null);
+  };
+  useBackHandler(challenge !== null || credentialsOpen, closeModals);
 
   const handleResult = useCallback(
     (res: AuthResult) => {
@@ -62,6 +77,7 @@ export const MobileLogin: React.FC<MobileLoginProps> = ({ onAuthenticated }) => 
         return;
       }
       if (res.challenge?.required) {
+        setCredentialsOpen(false);
         setChallenge(res.challenge);
         setError(null);
         return;
@@ -70,6 +86,17 @@ export const MobileLogin: React.FC<MobileLoginProps> = ({ onAuthenticated }) => 
     },
     [onAuthenticated]
   );
+
+  /** Toute connexion passe ici : une erreur imprévue ne laisse jamais le bouton bloqué. */
+  const attempt = async (login: () => Promise<AuthResult>) => {
+    setError(null);
+    setLoading(true);
+    handleResult(
+      await login().catch(
+        (err: unknown): AuthResult => ({ ok: false, error: err instanceof Error ? err.message : undefined })
+      )
+    );
+  };
 
   useEffect(() => {
     const q = schoolQuery.trim();
@@ -84,6 +111,8 @@ export const MobileLogin: React.FC<MobileLoginProps> = ({ onAuthenticated }) => 
       try {
         const list = await mobilePronote.searchSchools(q);
         if (!cancelled) setSchools(list);
+      } catch {
+        if (!cancelled) setSchools([]);
       } finally {
         if (!cancelled) setSearching(false);
       }
@@ -109,7 +138,7 @@ export const MobileLogin: React.FC<MobileLoginProps> = ({ onAuthenticated }) => 
 
   useEffect(() => {
     if (!cameraActive) return;
-    let raf = 0;
+    let stopScan = () => {};
     let cancelled = false;
     navigator.mediaDevices
       .getUserMedia({ video: { facingMode: 'environment' } })
@@ -123,28 +152,21 @@ export const MobileLogin: React.FC<MobileLoginProps> = ({ onAuthenticated }) => 
           videoRef.current.srcObject = stream;
           videoRef.current.play().catch(() => {});
         }
-        const tick = () => {
-          if (cancelled) return;
-          if (videoRef.current && canvasRef.current) {
-            const decoded = decodeQRFromVideo(videoRef.current, canvasRef.current);
-            if (decoded) {
-              stopCamera();
-              setQrPayload(decoded);
-              setError(null);
-              return;
-            }
-          }
-          raf = requestAnimationFrame(tick);
-        };
-        raf = requestAnimationFrame(tick);
+        if (!videoRef.current) return;
+        stopScan = scanVideoForQR(videoRef.current, (decoded) => {
+          stopCamera();
+          setQrPayload(decoded);
+          setError(null);
+        });
       })
       .catch(() => {
+        if (cancelled) return;
         setCameraActive(false);
-        setError("Accès caméra refusé. Importez une capture d'écran du QR Code depuis la galerie.");
+        setError("Accès caméra refusé. Importe une capture d'écran du QR Code depuis la galerie.");
       });
     return () => {
       cancelled = true;
-      cancelAnimationFrame(raf);
+      stopScan();
     };
   }, [cameraActive, stopCamera]);
 
@@ -159,46 +181,42 @@ export const MobileLogin: React.FC<MobileLoginProps> = ({ onAuthenticated }) => 
     }
     setError(null);
     setLoading(true);
-    try {
-      const nativeRes = await EntLogin.startLogin(options);
-      const authRes = await mobilePronote.loginWithToken({
-        url: nativeRes.url,
-        username: nativeRes.username,
-        token: nativeRes.token,
-        deviceUUID: nativeRes.deviceUUID,
-      });
-      handleResult(authRes);
-    } catch (err) {
+    // Rejeté seulement si l'élève referme la page de connexion : rien à signaler
+    const ent = await EntLogin.startLogin(options).catch(() => null);
+    if (!ent) {
       setLoading(false);
-      setError(err instanceof Error ? err.message : 'Connexion ENT annulée ou échouée.');
+      return;
     }
+    await attempt(() => mobilePronote.loginWithToken(ent));
   };
 
   const submitQr = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!qrPayload || qrPin.length !== 4) return;
-    setError(null);
-    setLoading(true);
-    const res = await mobilePronote.loginWithQR({ qr: qrPayload, pin: qrPin });
-    handleResult(res);
+    await attempt(() => mobilePronote.loginWithQR({ qr: qrPayload, pin: qrPin }));
   };
 
-  const launchDemo = async () => {
-    setError(null);
-    setLoading(true);
-    const res = await mobilePronote.loginDemo();
-    handleResult(res);
+  const launchDemo = () => attempt(() => mobilePronote.loginDemo());
+
+  const submitCredentials = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await attempt(() => mobilePronote.loginWithCredentials(credentials));
   };
 
   const submitChallenge = async (e: React.FormEvent) => {
     e.preventDefault();
-    setLoading(true);
-    const res = await mobilePronote.completeSecurityChallenge({
-      pin: challengePin.trim() || undefined,
-      deviceName: 'Noctis Android',
-    });
-    handleResult(res);
+    await attempt(() => mobilePronote.completeSecurityChallenge({ pin: challengePin }));
   };
+
+  const errorBanner = error && (
+    <div
+      role="alert"
+      className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/25 text-xs text-rose-300 flex items-start gap-2"
+    >
+      <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+      <span>{error}</span>
+    </div>
+  );
 
   return (
     <div className="h-full overflow-y-auto obsidian-glow safe-top safe-bottom px-5 py-8 flex flex-col justify-between">
@@ -250,12 +268,8 @@ export const MobileLogin: React.FC<MobileLoginProps> = ({ onAuthenticated }) => 
           </div>
 
           <div className="p-4 space-y-4">
-            {error && (
-              <div className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/25 text-xs text-rose-300 flex items-start gap-2">
-                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-                <span>{error}</span>
-              </div>
-            )}
+            {/* Dans une fenêtre, l'erreur s'affiche à l'intérieur (sinon elle est cachée derrière) */}
+            {!challenge && !credentialsOpen && errorBanner}
 
             {tab === 'ent' && (
               <div className="space-y-3.5">
@@ -342,7 +356,6 @@ export const MobileLogin: React.FC<MobileLoginProps> = ({ onAuthenticated }) => 
                 {cameraActive ? (
                   <div className="relative rounded-xl overflow-hidden bg-black aspect-square border border-white/10">
                     <video ref={videoRef} className="w-full h-full object-cover" muted playsInline />
-                    <canvas ref={canvasRef} className="hidden" />
                     <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
                       <div className="w-48 h-48 rounded-2xl border-2 border-accent shadow-[0_0_0_9999px_rgba(0,0,0,0.5)]" />
                     </div>
@@ -364,7 +377,7 @@ export const MobileLogin: React.FC<MobileLoginProps> = ({ onAuthenticated }) => 
                       onChange={async (e) => {
                         const f = e.target.files?.[0];
                         if (!f) return;
-                        const decoded = await decodeQRFromBlob(f);
+                        const decoded = await decodeQRFromImageBlob(f);
                         if (decoded) {
                           setQrPayload(decoded);
                           setError(null);
@@ -431,17 +444,85 @@ export const MobileLogin: React.FC<MobileLoginProps> = ({ onAuthenticated }) => 
           </div>
         </div>
 
-        {/* Demo button */}
-        <button
-          type="button"
-          disabled={loading}
-          onClick={launchDemo}
-          className="w-full py-2.5 text-xs text-zinc-400 hover:text-white flex items-center justify-center gap-1.5"
-        >
-          <Sparkles className="w-3.5 h-3.5 text-amber-400" />
-          Essayer le Mode Démo PRONOTE
-        </button>
+        <div className="flex items-center justify-between gap-3 px-1 text-xs text-zinc-400">
+          <button
+            type="button"
+            disabled={loading}
+            onClick={launchDemo}
+            className="py-2.5 flex items-center gap-1.5 disabled:opacity-50"
+          >
+            <Sparkles className="w-3.5 h-3.5 text-amber-400" />
+            Mode Démo
+          </button>
+          <button
+            type="button"
+            disabled={loading}
+            onClick={() => {
+              setError(null);
+              setCredentialsOpen(true);
+            }}
+            className="py-2.5 flex items-center gap-1.5 disabled:opacity-50"
+          >
+            <KeyRound className="w-3.5 h-3.5" />
+            Identifiants directs
+          </button>
+        </div>
       </div>
+
+      {/* Connexion directe, pour les établissements sans ENT */}
+      {credentialsOpen && (
+        <div className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-5">
+          <form
+            onSubmit={submitCredentials}
+            className="w-full max-w-sm rounded-2xl bg-[#101018] border border-white/10 p-5 space-y-3"
+          >
+            <div className="flex items-center gap-2.5">
+              <KeyRound className="w-5 h-5 text-accent" />
+              <div className="text-sm font-bold text-white">Connexion directe (sans ENT)</div>
+            </div>
+            {(
+              [
+                ['url', 'Adresse PRONOTE de ton établissement', 'text', 'url'],
+                ['username', 'Identifiant', 'text', 'text'],
+                ['password', 'Mot de passe', 'password', 'text'],
+              ] as const
+            ).map(([field, label, type, inputMode]) => (
+              <input
+                key={field}
+                type={type}
+                inputMode={inputMode}
+                required
+                autoCapitalize="none"
+                autoCorrect="off"
+                spellCheck={false}
+                placeholder={label}
+                aria-label={label}
+                value={credentials[field]}
+                onChange={(e) => setCredentials((prev) => ({ ...prev, [field]: e.target.value }))}
+                className="w-full px-3 py-2.5 rounded-xl bg-[#171722] border border-white/10 text-sm text-white placeholder:text-zinc-500 focus:border-accent/60 focus:outline-none"
+              />
+            ))}
+            {errorBanner}
+            <div className="flex justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={closeModals}
+                className="px-3.5 py-2 rounded-xl bg-white/[0.06] text-xs text-zinc-300"
+              >
+                Annuler
+              </button>
+              <button
+                type="submit"
+                disabled={loading}
+                className="px-4 py-2 rounded-xl bg-accent text-black text-xs font-bold flex items-center gap-1.5 disabled:opacity-50"
+              >
+                {loading && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                Se connecter
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
 
       {/* 2FA Modal */}
       {challenge && (
@@ -466,18 +547,21 @@ export const MobileLogin: React.FC<MobileLoginProps> = ({ onAuthenticated }) => 
                 className="w-full py-2.5 rounded-xl bg-[#171722] border border-white/10 text-center font-mono tracking-[0.4em] text-white"
               />
             )}
+            {errorBanner}
             <div className="flex justify-end gap-2">
               <button
                 type="button"
-                onClick={() => setChallenge(null)}
+                onClick={closeModals}
                 className="px-3.5 py-2 rounded-xl bg-white/[0.06] text-xs text-zinc-300"
               >
                 Annuler
               </button>
               <button
                 type="submit"
-                className="px-4 py-2 rounded-xl bg-accent text-black text-xs font-bold"
+                disabled={loading}
+                className="px-4 py-2 rounded-xl bg-accent text-black text-xs font-bold flex items-center gap-1.5 disabled:opacity-50"
               >
+                {loading && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
                 Valider
               </button>
             </div>

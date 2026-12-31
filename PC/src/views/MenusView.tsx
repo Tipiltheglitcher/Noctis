@@ -10,9 +10,12 @@ import {
 } from 'lucide-react';
 import type { MealDTO, MenuDayDTO } from '@shared/types';
 import { formatDateFull, isSameDay } from '@/utils/format';
+import { getInitialSchoolDate, getMondayOfWeek, splitPastDays } from '@/utils/schoolTime';
+import { LoadError } from '../components/Toast';
 
 interface MenusViewProps {
-  menus: MenuDayDTO[];
+  menus: MenuDayDTO[] | null;
+  error?: string | null;
   selectedDate: Date;
   loading: boolean;
   onChangeDate: (date: Date) => void;
@@ -116,14 +119,18 @@ const MealCard: React.FC<{
 
 export const MenusView: React.FC<MenusViewProps> = ({
   menus,
+  error,
   selectedDate,
   loading,
   onChangeDate,
 }) => {
   const [filter, setFilter] = useState<MealFilter>('both');
+  const [showPast, setShowPast] = useState(false);
   const now = new Date();
 
-  const hasAnyDinner = useMemo(() => menus.some((d) => Boolean(d.dinner)), [menus]);
+  const days = menus ?? [];
+  const { past, upcoming } = splitPastDays(days, now);
+  const hasAnyDinner = useMemo(() => (menus ?? []).some((d) => Boolean(d.dinner)), [menus]);
 
   const shiftWeek = (deltaWeeks: number) => {
     const next = new Date(selectedDate);
@@ -192,13 +199,17 @@ export const MenusView: React.FC<MenusViewProps> = ({
               <ChevronLeft className="w-4 h-4" />
             </button>
             <button
-              onClick={() => onChangeDate(new Date())}
+              title="Revenir à cette semaine"
+              onClick={() => onChangeDate(getInitialSchoolDate())}
               className="px-2.5 py-1 rounded-lg text-xs font-medium text-zinc-200 hover:bg-white/[0.06] flex items-center gap-1.5"
             >
               <Calendar className="w-3.5 h-3.5 text-accent" />
               <span>
                 Semaine du{' '}
-                {selectedDate.toLocaleDateString('fr-FR', { day: 'numeric', month: 'short' })}
+                {getMondayOfWeek(selectedDate).toLocaleDateString('fr-FR', {
+                  day: 'numeric',
+                  month: 'short',
+                })}
               </span>
             </button>
             <button
@@ -212,17 +223,29 @@ export const MenusView: React.FC<MenusViewProps> = ({
         </div>
       </div>
 
-      {menus.length === 0 ? (
+      {!menus && error ? (
+        <LoadError message={error} onRetry={() => onChangeDate(selectedDate)} />
+      ) : days.length === 0 ? (
         <div className="rounded-2xl bg-[#0D0D12] border border-white/[0.06] py-16 text-center">
           <UtensilsCrossed className="w-10 h-10 text-zinc-700 mx-auto mb-3" />
-          <p className="text-sm font-semibold text-zinc-300">Aucun menu publié cette semaine</p>
+          <p className="text-sm font-semibold text-zinc-300">
+            {loading ? 'Chargement des menus…' : 'Aucun menu publié cette semaine'}
+          </p>
           <p className="text-xs text-zinc-500 mt-1">
-            Essayez la semaine suivante ou précédente avec les flèches ci-dessus.
+            Essaie la semaine suivante ou précédente avec les flèches ci-dessus.
           </p>
         </div>
       ) : (
         <div className="space-y-5">
-          {menus.map((day) => {
+          {past.length > 0 && !showPast && (
+            <button
+              onClick={() => setShowPast(true)}
+              className="text-xs font-medium text-zinc-400 hover:text-white"
+            >
+              Voir aussi le début de la semaine ({past.length} {past.length > 1 ? 'jours' : 'jour'})
+            </button>
+          )}
+          {(showPast ? days : upcoming).map((day) => {
             const isToday = isSameDay(new Date(day.date), now);
             const showLunch = filter === 'both' || filter === 'lunch';
             const showDinner = (filter === 'both' && hasAnyDinner) || filter === 'dinner';

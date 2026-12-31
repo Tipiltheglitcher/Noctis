@@ -20,9 +20,7 @@ import {
   Calculator,
   Plus,
   Trash2,
-  Send,
-  Bell,
-  MessageSquare,
+  Video,
   Check,
   Palette,
   RefreshCw,
@@ -49,18 +47,17 @@ import type {
   CardStyle,
   CourseCardStyle,
   DensityStyle,
-  DiscussionSummaryDTO,
-  DiscussionThreadDTO,
   FontScale,
   GradesOverviewDTO,
   HolidayDTO,
   HomeworkDTO,
   LessonDetailsDTO,
+  AbsenceDTO,
+  AttachmentDTO,
   MealDTO,
   MenuDayDTO,
   MobileSettings,
   MobileTab,
-  NewsItemDTO,
   PeriodDTO,
   ShapeStyle,
   StudentProfile,
@@ -73,19 +70,24 @@ import {
   resolveMobileAccentHex,
 } from '@/utils/theme';
 import { mobilePronote } from '@/services/pronote';
-import { getAppVersion, openExternalUrl } from '@/services/updater';
+import { APP_VERSION, openExternalUrl } from '@/services/updater';
+import { useBackHandler } from '@/utils/backButton';
+import { LoadError } from '../../../PC/src/components/Toast';
+import { simulateAverages, type SimulatedGrade } from '../../../PC/src/utils/simulator';
 import {
   formatDateFull,
   formatDateRelative,
   formatDateShort,
+  formatDecimal,
   formatDurationMinutes,
   formatGradeNumber,
+  formatRooms,
   formatTime,
   getGradeColorClass,
   isSameDay,
   normalizeHexColor,
   sanitizeHtml,
-  stripHtml,
+  stripHtmlToPreview,
   toDateKey,
 } from '@/utils/format';
 import {
@@ -94,9 +96,11 @@ import {
   getInitialSchoolDate,
   getLessonTemporalState,
   getMondayOfWeek,
-  getNextSchoolDay,
   getRightToDisconnectInfo,
-  isWeekend,
+  getSchoolWeekDays,
+  splitPastDays,
+  startOfDay,
+  toSchoolDay,
 } from '@/utils/schoolTime';
 
 function hexToRgba(hex: string, alpha: number): string {
@@ -110,6 +114,31 @@ function hexToRgba(hex: string, alpha: number): string {
   }
   return `rgba(${r}, ${g}, ${b}, ${alpha})`;
 }
+
+const NO_ITEMS: TimetableItemDTO[] = [];
+
+const Attachment: React.FC<{ file: AttachmentDTO; label?: string }> = ({ file, label }) => {
+  const Icon = file.kind === 'link' ? ExternalLink : Paperclip;
+  return (
+    <button
+      type="button"
+      onClick={() => openExternalUrl(file.url)}
+      className="max-w-full px-2.5 py-1 rounded-lg bg-white/[0.06] text-[11px] text-zinc-200 inline-flex items-center gap-1"
+    >
+      <Icon className="w-3 h-3 text-accent shrink-0" />
+      <span className="truncate">{label ?? file.name}</span>
+    </button>
+  );
+};
+
+const Tag: React.FC<{ className?: string; children: React.ReactNode }> = ({
+  className = 'bg-white/[0.06] text-zinc-300',
+  children,
+}) => (
+  <span className={`px-1.5 py-0.5 rounded text-[10px] font-semibold inline-flex items-center gap-1 ${className}`}>
+    {children}
+  </span>
+);
 
 const MOBILE_RTD_DISMISS_KEY = 'noctis_mobile_rtd_dismissed';
 
@@ -129,7 +158,7 @@ function writeMobileRtdDismissed(key: string): void {
   }
 }
 
-const MobileRightToDisconnectNote: React.FC<{
+export const MobileRightToDisconnectNote: React.FC<{
   holidays?: HolidayDTO[];
 }> = ({ holidays }) => {
   const [now, setNow] = useState(() => new Date());
@@ -157,7 +186,7 @@ const MobileRightToDisconnectNote: React.FC<{
             <Info className="w-3.5 h-3.5" />
           </div>
           <p className="text-[11.5px] leading-relaxed text-sky-100/90">
-            Vous êtes actuellement dans une plage horaire où{' '}
+            Tu es actuellement dans une plage horaire où{' '}
             <strong className="font-semibold text-white">
               certaines informations sont masquées
             </strong>{' '}
@@ -255,6 +284,7 @@ const MobileSelectSheet: React.FC<{
   onChange: (value: string) => void;
 }> = ({ title, value, options, placeholder = 'Sélectionner…', fullWidth = false, onChange }) => {
   const [open, setOpen] = useState(false);
+  useBackHandler(open, () => setOpen(false));
   const selected = options.find((o) => o.value === value) ?? options[0];
 
   return (
@@ -354,9 +384,11 @@ export const MobileDashboard: React.FC<{
   profile: StudentProfile;
   timetableItems: TimetableItemDTO[];
   homework: HomeworkDTO[];
+  undoneHomeworkCount: number;
   grades: GradesOverviewDTO | null;
-  news: NewsItemDTO[];
-  unreadMessagesCount?: number;
+  unreadMessagesCount: number;
+  loading: boolean;
+  isOffline: boolean;
   widgets?: {
     showKpis: boolean;
     showTimetable: boolean;
@@ -369,9 +401,11 @@ export const MobileDashboard: React.FC<{
   profile,
   timetableItems,
   homework,
+  undoneHomeworkCount,
   grades,
-  news,
   unreadMessagesCount,
+  loading,
+  isOffline,
   widgets,
   showBreaks = true,
   onNavigate,
@@ -386,52 +420,32 @@ export const MobileDashboard: React.FC<{
     return () => clearInterval(id);
   }, []);
 
+  // Journée affichée : aujourd'hui, ou la prochaine journée de cours une fois celle-ci terminée
   const displayDay = useMemo(() => {
+    const itemsOn = (day: Date) =>
+      timetableItems
+        .filter((i) => isSameDay(new Date(i.startDate), day))
+        .sort((a, b) => new Date(a.startDate).getTime() - new Date(b.startDate).getTime());
+
     const adv = evaluateDayAutoAdvance(timetableItems, now);
-    const todayItems = timetableItems
-      .filter((i) => isSameDay(new Date(i.startDate), now))
-      .sort((a, b) => new Date(a.startDate).getTime() - new Date(b.startDate).getTime());
-
-    if (!adv.shouldAdvance && todayItems.length > 0) {
-      return { title: "Cours aujourd'hui", subtitle: null as string | null, items: todayItems };
+    let day = adv.targetDate;
+    let items = itemsOn(day);
+    if (items.length === 0) {
+      const next = timetableItems
+        .map((i) => new Date(i.startDate))
+        .filter((d) => d.getTime() > now.getTime())
+        .sort((a, b) => a.getTime() - b.getTime())[0];
+      if (next) {
+        day = next;
+        items = itemsOn(next);
+      }
     }
-
-    const targetItems = timetableItems
-      .filter((i) => isSameDay(new Date(i.startDate), adv.targetDate))
-      .sort((a, b) => new Date(a.startDate).getTime() - new Date(b.startDate).getTime());
-
-    if (targetItems.length > 0) {
-      const dayLbl = formatDateRelative(adv.targetDate.toISOString());
-      return {
-        title: `Cours · ${dayLbl.charAt(0).toUpperCase() + dayLbl.slice(1)}`,
-        subtitle: adv.label,
-        items: targetItems,
-      };
-    }
-
-    const upcoming = timetableItems.filter((item) => {
-      const d = new Date(item.startDate);
-      return !isWeekend(d) && new Date(item.endDate).getTime() > now.getTime();
-    });
-    if (upcoming.length > 0) {
-      const firstDate = new Date(upcoming[0].startDate);
-      const dayLbl = formatDateRelative(firstDate.toISOString());
-      return {
-        title: `Cours · ${dayLbl.charAt(0).toUpperCase() + dayLbl.slice(1)}`,
-        subtitle: adv.label,
-        items: upcoming
-          .filter((i) => isSameDay(new Date(i.startDate), firstDate))
-          .sort((a, b) => new Date(a.startDate).getTime() - new Date(b.startDate).getTime()),
-      };
-    }
-
-    const dayLbl = formatDateRelative(adv.targetDate.toISOString());
     return {
-      title: adv.shouldAdvance
-        ? `Cours · ${dayLbl.charAt(0).toUpperCase() + dayLbl.slice(1)}`
-        : "Cours aujourd'hui",
+      title: isSameDay(day, now)
+        ? "Cours aujourd'hui"
+        : `Cours · ${formatDateRelative(day.toISOString())}`,
       subtitle: adv.label,
-      items: [],
+      items,
     };
   }, [timetableItems, now]);
 
@@ -471,9 +485,7 @@ export const MobileDashboard: React.FC<{
         item: current,
       };
     }
-    const upcoming = active.find(
-      (c) => !isWeekend(new Date(c.startDate)) && new Date(c.startDate).getTime() > now.getTime()
-    );
+    const upcoming = active.find((c) => new Date(c.startDate).getTime() > now.getTime());
     return upcoming
       ? {
           isLive: false,
@@ -532,7 +544,7 @@ export const MobileDashboard: React.FC<{
             </div>
             <div className="text-sm font-bold text-white truncate">{nextLesson.item.title}</div>
             <div className="text-xs text-zinc-400 truncate">
-              {nextLesson.item.classrooms.join(', ') || 'Salle non précisée'}
+              {formatRooms(nextLesson.item.classrooms) || 'Salle non précisée'}
               {nextLesson.item.teachers[0] ? ` · ${nextLesson.item.teachers[0]}` : ''}
             </div>
             {nextLesson.isLive && (
@@ -571,39 +583,26 @@ export const MobileDashboard: React.FC<{
         >
           <div className="text-[10.5px] text-zinc-400">Devoirs</div>
           <div className="text-lg font-extrabold text-white mt-0.5 tabular-nums">
-            {urgentHw.length}
+            {undoneHomeworkCount}
           </div>
         </button>
-        {(() => {
-          const unreadInfoTotal =
-            unreadMessagesCount ?? news.filter((n) => !n.read).length;
-          return (
-            <button
-              onClick={() => onNavigate('messages')}
-              className={`relative p-3 rounded-2xl border text-left ${
-                unreadInfoTotal > 0
-                  ? 'bg-accent/[0.08] border-accent/35'
-                  : 'bg-[#0F0F16] border-white/[0.06]'
-              }`}
-            >
-              <div className="flex items-center justify-between gap-1">
-                <div className="text-[10.5px] text-zinc-400">Infos</div>
-                {unreadInfoTotal > 0 && (
-                  <span className="min-w-[18px] h-[18px] px-1 rounded-full bg-accent text-black text-[10px] font-extrabold flex items-center justify-center tabular-nums shadow-glow">
-                    {unreadInfoTotal > 99 ? '99+' : unreadInfoTotal}
-                  </span>
-                )}
-              </div>
-              <div
-                className={`text-lg font-extrabold mt-0.5 tabular-nums ${
-                  unreadInfoTotal > 0 ? 'text-accent' : 'text-white'
-                }`}
-              >
-                {unreadInfoTotal}
-              </div>
-            </button>
-          );
-        })()}
+        <button
+          onClick={() => onNavigate('messages')}
+          className={`p-3 rounded-2xl border text-left ${
+            unreadMessagesCount > 0
+              ? 'bg-accent/[0.08] border-accent/35'
+              : 'bg-[#0F0F16] border-white/[0.06]'
+          }`}
+        >
+          <div className="text-[10.5px] text-zinc-400">Non lus</div>
+          <div
+            className={`text-lg font-extrabold mt-0.5 tabular-nums ${
+              unreadMessagesCount > 0 ? 'text-accent' : 'text-white'
+            }`}
+          >
+            {unreadMessagesCount}
+          </div>
+        </button>
       </div>
       )}
 
@@ -622,7 +621,13 @@ export const MobileDashboard: React.FC<{
           </button>
         </div>
         {displayDay.items.length === 0 ? (
-          <p className="text-xs text-zinc-500 py-3 text-center">Aucun cours prévu.</p>
+          <p className="text-xs text-zinc-500 py-3 text-center">
+            {loading
+              ? 'Chargement…'
+              : isOffline
+              ? 'Emploi du temps indisponible hors ligne.'
+              : 'Aucun cours prévu.'}
+          </p>
         ) : (
           displayTimeline.map((row) => {
             if (row.kind === 'break') {
@@ -703,7 +708,9 @@ export const MobileDashboard: React.FC<{
                     )}
                   </div>
                   <div className="text-[11px] text-zinc-400 truncate">
-                    {c.canceled ? c.status || 'Annulé' : c.classrooms.join(', ')}
+                    {c.canceled
+                      ? c.status || 'Annulé'
+                      : [formatRooms(c.classrooms), c.status].filter(Boolean).join(' · ')}
                   </div>
                 </div>
               </div>
@@ -723,7 +730,9 @@ export const MobileDashboard: React.FC<{
           </button>
         </div>
         {urgentHw.length === 0 ? (
-          <p className="text-xs text-zinc-500 py-3 text-center">Tout est à jour !</p>
+          <p className="text-xs text-zinc-500 py-3 text-center">
+            {loading && homework.length === 0 ? 'Chargement…' : 'Tout est à jour !'}
+          </p>
         ) : (
           urgentHw.map((hw) => (
             <div
@@ -741,7 +750,7 @@ export const MobileDashboard: React.FC<{
                   </span>
                 </div>
                 <p className="text-[11.5px] text-zinc-400 line-clamp-2 mt-0.5">
-                  {stripHtml(hw.description)}
+                  {stripHtmlToPreview(hw.description, 120)}
                 </p>
               </div>
             </div>
@@ -756,6 +765,7 @@ export const MobileDashboard: React.FC<{
 /* ================= TIMETABLE + COURSE DETAIL BOTTOM SHEET (PRONOTE STYLE) ================= */
 export const MobileTimetable: React.FC<{
   timetable: TimetableResponse | null;
+  error?: string | null;
   homework: HomeworkDTO[];
   selectedDate: Date;
   loading: boolean;
@@ -766,6 +776,7 @@ export const MobileTimetable: React.FC<{
   onToggleHomework: (id: string, done: boolean) => void;
 }> = ({
   timetable,
+  error,
   homework,
   selectedDate,
   loading,
@@ -777,38 +788,28 @@ export const MobileTimetable: React.FC<{
 }) => {
   const [now, setNow] = useState(() => new Date());
   const [selectedItem, setSelectedItem] = useState<TimetableItemDTO | null>(null);
+  /** Contenu des séances déjà ouvertes ; `null` = rien de publié. */
   const [detailsCache, setDetailsCache] = useState<Record<string, LessonDetailsDTO | null>>({});
-  const [loadingDetails, setLoadingDetails] = useState(false);
+  const [detailsError, setDetailsError] = useState<string | null>(null);
+  useBackHandler(selectedItem !== null, () => setSelectedItem(null));
 
   useEffect(() => {
     const id = setInterval(() => setNow(new Date()), 30_000);
     return () => clearInterval(id);
   }, []);
 
-  const effectiveDate = useMemo(
-    () => (isWeekend(selectedDate) ? getNextSchoolDay(selectedDate) : selectedDate),
-    [selectedDate]
-  );
-
+  const items = timetable?.items ?? NO_ITEMS;
+  const effectiveDate = useMemo(() => toSchoolDay(selectedDate, items), [selectedDate, items]);
   const monday = useMemo(() => getMondayOfWeek(effectiveDate), [effectiveDate]);
-
-  // Strictly Monday -> Friday (no Saturday / Sunday!)
-  const weekDays = useMemo(
-    () =>
-      Array.from({ length: 5 }, (_, i) => {
-        const d = new Date(monday);
-        d.setDate(monday.getDate() + i);
-        return d;
-      }),
-    [monday]
-  );
+  // Lundi → vendredi, plus le samedi uniquement s'il y a cours
+  const weekDays = useMemo(() => getSchoolWeekDays(monday, items), [monday, items]);
 
   const dayItems = useMemo(
     () =>
-      (timetable?.items ?? [])
+      items
         .filter((item) => isSameDay(new Date(item.startDate), effectiveDate))
         .sort((a, b) => new Date(a.startDate).getTime() - new Date(b.startDate).getTime()),
-    [timetable, effectiveDate]
+    [items, effectiveDate]
   );
 
   const timelineRows = useMemo(() => {
@@ -831,25 +832,38 @@ export const MobileTimetable: React.FC<{
     return rows.sort((a, b) => a.sortKey - b.sortKey);
   }, [dayItems, showBreaks]);
 
+  const openResourceId = selectedItem?.lessonResourceID;
+  const loadingDetails =
+    openResourceId !== undefined && !(openResourceId in detailsCache) && !detailsError;
   useEffect(() => {
-    const resId = selectedItem?.lessonResourceID;
-    if (!resId || resId in detailsCache) return;
-    let cancelled = false;
-    setLoadingDetails(true);
-    mobilePronote
-      .getLessonDetails(resId)
-      .then((res) => {
-        if (!cancelled) setDetailsCache((p) => ({ ...p, [resId]: res }));
-      })
-      .finally(() => {
-        if (!cancelled) setLoadingDetails(false);
-      });
+    setDetailsError(null);
+    if (!openResourceId || openResourceId in detailsCache) return;
+    let active = true;
+    mobilePronote.getLessonDetails(openResourceId).then(
+      // Résultat gardé même si la fiche a été refermée entre-temps
+      (res) => setDetailsCache((prev) => ({ ...prev, [openResourceId]: res })),
+      (err) => active && setDetailsError(err instanceof Error ? err.message : 'Chargement impossible.')
+    );
     return () => {
-      cancelled = true;
+      active = false;
     };
-  }, [selectedItem?.lessonResourceID, detailsCache]);
+  }, [openResourceId, detailsCache]);
 
-  const details = selectedItem?.lessonResourceID ? detailsCache[selectedItem.lessonResourceID] : null;
+  const details = openResourceId ? detailsCache[openResourceId] : null;
+  /** Devoirs de la séance, puis ceux de la même matière à rendre ce jour-là. */
+  const relatedHomework = useMemo(() => {
+    if (!selectedItem) return [];
+    const byId = new Map((details?.assignments ?? []).map((a) => [a.id, a]));
+    const day = new Date(selectedItem.startDate);
+    const subject = selectedItem.title.trim().toLowerCase();
+    for (const h of homework) {
+      const sameLesson =
+        h.subject.trim().toLowerCase() === subject && isSameDay(new Date(h.deadline), day);
+      if (sameLesson || byId.has(h.id)) byId.set(h.id, h);
+    }
+    return [...byId.values()];
+  }, [selectedItem, details, homework]);
+
   const shiftWeek = (delta: number) => {
     const next = new Date(effectiveDate);
     next.setDate(next.getDate() + delta * 7);
@@ -890,7 +904,7 @@ export const MobileTimetable: React.FC<{
             <Sparkles className="w-3.5 h-3.5 shrink-0" />
             {autoAdvanceNote}
           </span>
-          {!isWeekend(now) && !isSameDay(effectiveDate, now) && (
+          {weekDays.some((d) => isSameDay(d, now)) && !isSameDay(effectiveDate, now) && (
             <button
               onClick={() => onChangeDate(new Date())}
               className="underline underline-offset-2 font-semibold text-emerald-200 shrink-0"
@@ -901,12 +915,14 @@ export const MobileTimetable: React.FC<{
         </div>
       )}
 
-      {/* 5-day Mon-Fri Picker (No Sat / Sun!) */}
-      <div className="grid grid-cols-5 gap-1.5">
+      <div
+        className="grid gap-1.5"
+        style={{ gridTemplateColumns: `repeat(${weekDays.length}, minmax(0, 1fr))` }}
+      >
         {weekDays.map((d, idx) => {
           const active = isSameDay(d, effectiveDate);
           const isToday = isSameDay(d, now);
-          const labels = ['Lun', 'Mar', 'Mer', 'Jeu', 'Ven'];
+          const labels = ['Lun', 'Mar', 'Mer', 'Jeu', 'Ven', 'Sam'];
           return (
             <button
               key={d.toISOString()}
@@ -928,7 +944,7 @@ export const MobileTimetable: React.FC<{
 
       {/* Selected Day Header */}
       <div className="flex items-center justify-between px-0.5 text-[11.5px] text-zinc-400">
-        <span className="capitalize font-semibold text-zinc-200">
+        <span className="inline-block first-letter:uppercase font-semibold text-zinc-200">
           {formatDateFull(effectiveDate.toISOString())}
         </span>
         <span className="tabular-nums">
@@ -938,9 +954,11 @@ export const MobileTimetable: React.FC<{
 
       {/* PRONOTE-Style Vertical Timeline with Lunch Break + Active Highlight + Past Grayout */}
       <div className="space-y-2.5">
-        {dayItems.length === 0 ? (
+        {!timetable && error ? (
+          <LoadError message={error} onRetry={() => onChangeDate(selectedDate)} />
+        ) : dayItems.length === 0 ? (
           <div className="rounded-2xl bg-[#0D0D13] border border-white/[0.06] py-12 text-center text-xs text-zinc-500">
-            Aucun cours ce jour.
+            {loading ? 'Chargement…' : 'Aucun cours ce jour.'}
           </div>
         ) : (
           timelineRows.map((row) => {
@@ -1002,7 +1020,7 @@ export const MobileTimetable: React.FC<{
                         isLunch ? 'text-amber-200' : 'text-zinc-300'
                       }`}
                     >
-                      {isLunch ? 'Pause déjeuner' : 'Pause / Permanence'}
+                      {isLunch ? 'Pause déjeuner' : 'Pause'}
                     </div>
                     <div className="text-[11px] text-zinc-400 tabular-nums">
                       Durée : {formatDurationMinutes(row.brk.durationMinutes)}
@@ -1148,7 +1166,7 @@ export const MobileTimetable: React.FC<{
                         {item.classrooms.length > 0 ? ' · ' : ''}
                       </span>
                     ) : null}
-                    {item.classrooms.length > 0 && `Salle ${item.classrooms.join(', ')}`}
+                    {formatRooms(item.classrooms)}
                   </div>
 
                   {item.teachers[0] && (
@@ -1204,7 +1222,7 @@ export const MobileTimetable: React.FC<{
                 <h2 className="text-base font-bold text-white">{selectedItem.title}</h2>
                 <p className="text-xs text-zinc-400 mt-0.5 flex items-center gap-1.5">
                   <Clock className="w-3.5 h-3.5 text-accent" />
-                  {formatTime(selectedItem.startDate)} – {formatTime(selectedItem.endDate)}
+                  {formatDateRelative(selectedItem.startDate)} · {formatTime(selectedItem.startDate)} – {formatTime(selectedItem.endDate)}
                 </p>
               </div>
               <button onClick={() => setSelectedItem(null)} className="p-1.5 text-zinc-400">
@@ -1213,9 +1231,23 @@ export const MobileTimetable: React.FC<{
             </div>
             <div className="flex-1 overflow-y-auto p-4 space-y-4 text-xs">
               {(selectedItem.canceled || selectedItem.status) && (
-                <div className="px-3 py-2 rounded-xl bg-rose-500/15 border border-rose-500/25 text-rose-200 font-semibold flex items-center gap-2">
-                  <AlertCircle className="w-4 h-4" />
+                <div
+                  className={`px-3 py-2 rounded-xl border font-semibold flex items-center gap-2 ${
+                    selectedItem.canceled
+                      ? 'bg-rose-500/15 border-rose-500/25 text-rose-200'
+                      : 'bg-amber-500/12 border-amber-400/25 text-amber-200'
+                  }`}
+                >
+                  <AlertCircle className="w-4 h-4 shrink-0" />
                   {selectedItem.status || 'Cours annulé'}
+                </div>
+              )}
+              {(selectedItem.test || selectedItem.exempted) && (
+                <div className="flex gap-1.5">
+                  {selectedItem.test && (
+                    <Tag className="bg-amber-500/15 text-amber-300">Devoir surveillé</Tag>
+                  )}
+                  {selectedItem.exempted && <Tag className="bg-sky-500/15 text-sky-300">Dispensé</Tag>}
                 </div>
               )}
               <div className="space-y-2 text-zinc-300">
@@ -1228,7 +1260,7 @@ export const MobileTimetable: React.FC<{
                 {selectedItem.classrooms.length > 0 && (
                   <div className="flex items-center gap-2">
                     <MapPin className="w-4 h-4 text-zinc-500" />
-                    Salle {selectedItem.classrooms.join(', ')}
+                    {formatRooms(selectedItem.classrooms)}
                   </div>
                 )}
                 {selectedItem.groups.length > 0 && (
@@ -1237,6 +1269,20 @@ export const MobileTimetable: React.FC<{
                     {selectedItem.groups.join(', ')}
                   </div>
                 )}
+                {selectedItem.notes && (
+                  <div className="p-2.5 rounded-xl bg-white/[0.03] border border-white/[0.06]">
+                    {selectedItem.notes}
+                  </div>
+                )}
+                {selectedItem.virtualClassrooms.map((url) => (
+                  <button
+                    key={url}
+                    onClick={() => openExternalUrl(url)}
+                    className="w-full px-3 py-2.5 rounded-xl bg-accent/15 border border-accent/30 text-accent font-semibold flex items-center justify-center gap-1.5"
+                  >
+                    <Video className="w-4 h-4" /> Rejoindre la classe virtuelle
+                  </button>
+                ))}
               </div>
 
               {selectedItem.lessonResourceID && (
@@ -1263,48 +1309,49 @@ export const MobileTimetable: React.FC<{
                         {c.files.length > 0 && (
                           <div className="flex flex-wrap gap-1.5 pt-1">
                             {c.files.map((f) => (
-                              <button
-                                key={f.id}
-                                onClick={() => openExternalUrl(f.url)}
-                                className="px-2.5 py-1 rounded-lg bg-white/[0.06] text-[11px] text-zinc-200 inline-flex items-center gap-1"
-                              >
-                                <Paperclip className="w-3 h-3 text-accent" />
-                                {f.name}
-                              </button>
+                              <Attachment key={f.id} file={f} />
                             ))}
                           </div>
                         )}
                       </div>
                     ))
+                  ) : detailsError ? (
+                    <p className="text-amber-200/90">{detailsError}</p>
                   ) : !loadingDetails ? (
                     <p className="text-zinc-500">Aucun contenu renseigné pour ce cours.</p>
                   ) : null}
+                </div>
+              )}
 
-                  {(details?.assignments.length ?? 0) > 0 && (
-                    <div className="space-y-2 pt-2">
-                      <div className="text-[11px] font-bold uppercase text-emerald-400">
-                        Devoirs liés
+              {relatedHomework.length > 0 && (
+                <div className="space-y-2 pt-3 border-t border-white/[0.06]">
+                  <div className="text-[11px] font-bold uppercase tracking-wider text-emerald-400">
+                    Travail à faire ({relatedHomework.length})
+                  </div>
+                  {relatedHomework.map((hw) => (
+                    <div key={hw.id} className="p-2.5 rounded-xl bg-[#161622] flex items-start gap-2">
+                      <button
+                        onClick={() => onToggleHomework(hw.id, !hw.done)}
+                        aria-label={hw.done ? 'Marquer non fait' : 'Marquer fait'}
+                        className="mt-0.5 shrink-0"
+                      >
+                        {hw.done ? (
+                          <CheckCircle2 className="w-4 h-4 text-emerald-400" />
+                        ) : (
+                          <Circle className="w-4 h-4 text-zinc-400" />
+                        )}
+                      </button>
+                      <div className="min-w-0 flex-1">
+                        <div className="text-[10.5px] text-zinc-500">
+                          Pour {formatDateRelative(hw.deadline)}
+                        </div>
+                        <div
+                          className="pronote-html"
+                          dangerouslySetInnerHTML={{ __html: sanitizeHtml(hw.description) }}
+                        />
                       </div>
-                      {details!.assignments.map((a) => {
-                        const live = homework.find((h) => h.id === a.id) ?? a;
-                        return (
-                          <div key={live.id} className="p-2.5 rounded-xl bg-[#161622] flex items-start gap-2">
-                            <button onClick={() => onToggleHomework(live.id, !live.done)}>
-                              {live.done ? (
-                                <CheckCircle2 className="w-4 h-4 text-emerald-400" />
-                              ) : (
-                                <Circle className="w-4 h-4 text-zinc-400" />
-                              )}
-                            </button>
-                            <div
-                              className="pronote-html flex-1"
-                              dangerouslySetInnerHTML={{ __html: sanitizeHtml(live.description) }}
-                            />
-                          </div>
-                        );
-                      })}
                     </div>
-                  )}
+                  ))}
                 </div>
               )}
             </div>
@@ -1317,15 +1364,37 @@ export const MobileTimetable: React.FC<{
 };
 
 /* ================= HOMEWORK ================= */
+const DIFFICULTIES: Record<number, { label: string; className: string }> = {
+  1: { label: 'Facile', className: 'bg-emerald-500/15 text-emerald-300' },
+  2: { label: 'Moyen', className: 'bg-amber-500/15 text-amber-300' },
+  3: { label: 'Difficile', className: 'bg-rose-500/15 text-rose-300' },
+};
+
+const RETURN_KINDS: Record<number, string> = {
+  1: 'Rendu papier',
+  2: 'À rendre sur PRONOTE',
+  3: 'Kiosque',
+  4: 'Enregistrement audio',
+};
+
 export const MobileHomework: React.FC<{
   homework: HomeworkDTO[];
+  error?: string | null;
+  loading: boolean;
   holidays?: HolidayDTO[];
   onToggleDone: (id: string, done: boolean) => void;
-}> = ({ homework, holidays, onToggleDone }) => {
+  onRetry: () => void;
+}> = ({ homework, error, loading, holidays, onToggleDone, onRetry }) => {
   const [filter, setFilter] = useState<'todo' | 'done' | 'all'>('todo');
+  const today = startOfDay(new Date()).getTime();
   const grouped = useMemo(() => {
+    // « À faire » : ni coché, ni passé (même règle que le compteur de l'accueil)
     const filtered = homework.filter((h) =>
-      filter === 'todo' ? !h.done : filter === 'done' ? h.done : true
+      filter === 'todo'
+        ? !h.done && new Date(h.deadline).getTime() >= today
+        : filter === 'done'
+        ? h.done
+        : true
     );
     const map = new Map<string, { deadline: string; items: HomeworkDTO[] }>();
     for (const h of filtered) {
@@ -1336,7 +1405,7 @@ export const MobileHomework: React.FC<{
     return Array.from(map.entries())
       .sort(([a], [b]) => a.localeCompare(b))
       .map(([, v]) => v);
-  }, [homework, filter]);
+  }, [homework, filter, today]);
 
   return (
     <div className="p-4 space-y-4">
@@ -1359,9 +1428,15 @@ export const MobileHomework: React.FC<{
 
       <MobileRightToDisconnectNote holidays={holidays} />
 
-      {grouped.length === 0 ? (
+      {error ? (
+        <LoadError message={error} onRetry={onRetry} />
+      ) : grouped.length === 0 ? (
         <div className="rounded-2xl bg-[#0D0D13] border border-white/[0.06] py-14 text-center text-xs text-zinc-500">
-          Aucun devoir dans cette catégorie.
+          {loading && homework.length === 0
+            ? 'Chargement…'
+            : filter === 'todo'
+            ? 'Aucun devoir restant, beau travail !'
+            : 'Aucun devoir dans cette catégorie.'}
         </div>
       ) : (
         grouped.map((g) => (
@@ -1394,6 +1469,22 @@ export const MobileHomework: React.FC<{
                         {hw.subject}
                       </span>
                     </div>
+                    <div className="flex flex-wrap gap-1 mt-1.5 empty:hidden">
+                      {RETURN_KINDS[hw.returnKind] && (
+                        <Tag className="bg-accent/15 text-accent">{RETURN_KINDS[hw.returnKind]}</Tag>
+                      )}
+                      {DIFFICULTIES[hw.difficulty] && (
+                        <Tag className={DIFFICULTIES[hw.difficulty].className}>
+                          {DIFFICULTIES[hw.difficulty].label}
+                        </Tag>
+                      )}
+                      {(hw.lengthMinutes ?? 0) > 0 && (
+                        <Tag>
+                          <Clock className="w-3 h-3" />
+                          {formatDurationMinutes(hw.lengthMinutes!)}
+                        </Tag>
+                      )}
+                    </div>
                     <div
                       className="pronote-html mt-1.5"
                       dangerouslySetInnerHTML={{ __html: sanitizeHtml(hw.description) }}
@@ -1401,18 +1492,7 @@ export const MobileHomework: React.FC<{
                     {hw.attachments.length > 0 && (
                       <div className="flex flex-wrap gap-1.5 mt-2">
                         {hw.attachments.map((att) => (
-                          <button
-                            key={att.id}
-                            onClick={() => openExternalUrl(att.url)}
-                            className="px-2.5 py-1 rounded-lg bg-white/[0.06] text-[11px] text-zinc-200 inline-flex items-center gap-1"
-                          >
-                            {att.kind === 'link' ? (
-                              <ExternalLink className="w-3 h-3 text-accent" />
-                            ) : (
-                              <Paperclip className="w-3 h-3 text-accent" />
-                            )}
-                            {att.name}
-                          </button>
+                          <Attachment key={att.id} file={att} />
                         ))}
                       </div>
                     )}
@@ -1430,102 +1510,21 @@ export const MobileHomework: React.FC<{
 /* ================= GRADES + SIMULATOR ================= */
 export const MobileGrades: React.FC<{
   grades: GradesOverviewDTO | null;
+  error?: string | null;
+  loading: boolean;
   periods: PeriodDTO[];
   selectedPeriodId: string;
   holidays?: HolidayDTO[];
   onSelectPeriod: (id: string) => void;
-}> = ({ grades, periods, selectedPeriodId, holidays, onSelectPeriod }) => {
+}> = ({ grades, error, loading, periods, selectedPeriodId, holidays, onSelectPeriod }) => {
   const [simOpen, setSimOpen] = useState(false);
-  const [sims, setSims] = useState<Array<{ id: string; subjectId: string; subject: string; val: number; outOf: number; coef: number }>>([]);
+  const [sims, setSims] = useState<SimulatedGrade[]>([]);
   const [simSub, setSimSub] = useState('');
   const [simVal, setSimVal] = useState('16');
   const [simOut, setSimOut] = useState('20');
   const [simCoef, setSimCoef] = useState('1');
 
-  const computed = useMemo(() => {
-    const subjects = (grades?.subjectsAverages ?? []).map((sa) => {
-      const real = (grades?.grades ?? []).filter((g) => g.subjectId === sa.subjectId);
-      const extra = sims.filter((s) => s.subjectId === sa.subjectId);
-      let avg = sa.student;
-      if (extra.length > 0) {
-        const outOfBase = sa.outOf > 0 ? sa.outOf : 20;
-        const baseAvgOn20 =
-          sa.student !== undefined ? (sa.student / outOfBase) * 20 : undefined;
-
-        let realWeight = 0;
-        for (const g of real) {
-          if (g.value.kind !== 0 || g.outOf <= 0) continue;
-          if (g.isBonus) continue;
-          const gradeOn20 = (g.value.points / g.outOf) * 20;
-          if (g.isOptional && baseAvgOn20 !== undefined && gradeOn20 < baseAvgOn20) continue;
-          const scaleFactor = g.isOutOf20 === false ? g.outOf / 20 : 1;
-          realWeight += Math.max(0.01, (g.coefficient || 1) * scaleFactor);
-        }
-
-        let sum = 0;
-        let coef = 0;
-        if (baseAvgOn20 !== undefined) {
-          const baseWeight = realWeight > 0 ? realWeight : 1;
-          sum = baseAvgOn20 * baseWeight;
-          coef = baseWeight;
-        }
-        for (const e of extra) {
-          if (e.outOf > 0 && e.coef > 0) {
-            sum += (e.val / e.outOf) * 20 * e.coef;
-            coef += e.coef;
-          }
-        }
-        const simOn20 = coef > 0 ? sum / coef : baseAvgOn20;
-        avg =
-          simOn20 !== undefined
-            ? Math.max(0, Math.min(outOfBase, (simOn20 / 20) * outOfBase))
-            : sa.student;
-      }
-      return { ...sa, real, extra, avg };
-    });
-
-    let overall = grades?.overallAverage;
-    if (sims.length > 0) {
-      if (grades?.overallAverage !== undefined) {
-        const ratedReal = subjects.filter((s) => s.student !== undefined);
-        const newlyRated = subjects.filter(
-          (s) => s.student === undefined && s.avg !== undefined
-        );
-        const baseCount = Math.max(1, ratedReal.length);
-        let deltaSum = 0;
-        for (const s of ratedReal) {
-          if (s.avg !== undefined && s.student !== undefined) {
-            const outOfBase = s.outOf > 0 ? s.outOf : 20;
-            deltaSum += ((s.avg - s.student) / outOfBase) * 20;
-          }
-        }
-        const anchored = grades.overallAverage + deltaSum / baseCount;
-        if (newlyRated.length > 0) {
-          const extraSum = newlyRated.reduce((acc, s) => {
-            const outOfBase = s.outOf > 0 ? s.outOf : 20;
-            return acc + ((s.avg ?? 0) / outOfBase) * 20;
-          }, 0);
-          overall = Math.max(
-            0,
-            Math.min(20, (anchored * baseCount + extraSum) / (baseCount + newlyRated.length))
-          );
-        } else {
-          overall = Math.max(0, Math.min(20, anchored));
-        }
-      } else {
-        const avgs = subjects
-          .filter((s) => s.avg !== undefined)
-          .map((s) => {
-            const outOfBase = s.outOf > 0 ? s.outOf : 20;
-            return ((s.avg ?? 0) / outOfBase) * 20;
-          });
-        if (avgs.length > 0) {
-          overall = avgs.reduce((a, b) => a + b, 0) / avgs.length;
-        }
-      }
-    }
-    return { subjects, overall };
-  }, [grades, sims]);
+  const computed = useMemo(() => simulateAverages(grades, sims), [grades, sims]);
 
   const overallDelta =
     sims.length > 0 &&
@@ -1642,8 +1641,8 @@ export const MobileGrades: React.FC<{
               value: s.subjectId,
               label: s.subject,
               subtitle:
-                s.avg !== undefined
-                  ? `Moyenne actuelle : ${formatGradeNumber(s.avg)}/${s.outOf}`
+                s.simulatedAverage !== undefined
+                  ? `Moyenne actuelle : ${formatGradeNumber(s.simulatedAverage)}/${formatDecimal(s.outOf)}`
                   : 'Aucune note pour le moment',
               colorDot: normalizeHexColor(s.backgroundColor),
             }))}
@@ -1734,9 +1733,9 @@ export const MobileGrades: React.FC<{
                   id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
                   subjectId: sub.subjectId,
                   subject: sub.subject,
-                  val: clampedVal,
+                  value: clampedVal,
                   outOf: o,
-                  coef: c,
+                  coefficient: c,
                 },
               ]);
             }}
@@ -1754,10 +1753,10 @@ export const MobileGrades: React.FC<{
                 >
                   <span className="truncate max-w-[140px]">{s.subject}</span>
                   <strong className="text-accent tabular-nums">
-                    {String(s.val).replace('.', ',')}/{s.outOf}
+                    {formatDecimal(s.value)}/{formatDecimal(s.outOf)}
                   </strong>
-                  {s.coef !== 1 && (
-                    <span className="text-zinc-400 text-[10px]">(c.{s.coef})</span>
+                  {s.coefficient !== 1 && (
+                    <span className="text-zinc-400 text-[10px]">(c.{formatDecimal(s.coefficient)})</span>
                   )}
                   <button
                     type="button"
@@ -1774,11 +1773,20 @@ export const MobileGrades: React.FC<{
       )}
 
       {/* Subjects */}
+      {computed.subjects.length === 0 &&
+        (error ? (
+          <LoadError message={error} onRetry={() => onSelectPeriod(selectedPeriodId)} />
+        ) : (
+          <div className="rounded-2xl bg-[#0D0D13] border border-white/[0.06] py-14 text-center text-xs text-zinc-500">
+            {loading ? 'Chargement des notes…' : 'Aucune note sur cette période.'}
+          </div>
+        ))}
       <div className="space-y-2.5">
         {computed.subjects.map((sa) => {
+          const average = sa.simulatedAverage;
           const subjectDelta =
-            sa.extra.length > 0 && sa.avg !== undefined && sa.student !== undefined
-              ? sa.avg - sa.student
+            sa.simulated.length > 0 && average !== undefined && sa.student !== undefined
+              ? average - sa.student
               : null;
           return (
             <div key={sa.subjectId} className="rounded-2xl bg-[#0D0D14] border border-white/[0.06] overflow-hidden">
@@ -1804,16 +1812,22 @@ export const MobileGrades: React.FC<{
                     </span>
                   )}
                   <div>
-                    <span className={sa.avg !== undefined ? getGradeColorClass(sa.avg) : 'text-zinc-400'}>
-                      {formatGradeNumber(sa.avg)}
+                    <span
+                      className={
+                        average !== undefined
+                          ? getGradeColorClass((average / sa.outOf) * 20)
+                          : 'text-zinc-400'
+                      }
+                    >
+                      {formatGradeNumber(average)}
                     </span>
-                    <span className="text-xs text-zinc-500">/{sa.outOf}</span>
+                    <span className="text-xs text-zinc-500">/{formatDecimal(sa.outOf)}</span>
                   </div>
                 </div>
               </div>
-              {(sa.real.length > 0 || sa.extra.length > 0) && (
+              {(sa.grades.length > 0 || sa.simulated.length > 0) && (
                 <div className="border-t border-white/[0.05] divide-y divide-white/[0.04] bg-[#09090E]">
-                  {sa.extra.map((sg) => (
+                  {sa.simulated.map((sg) => (
                     <div
                       key={sg.id}
                       className="px-4 py-2.5 flex items-center justify-between gap-2 text-xs bg-accent/[0.06]"
@@ -1821,12 +1835,12 @@ export const MobileGrades: React.FC<{
                       <div className="flex items-center gap-1.5 min-w-0 text-accent font-medium">
                         <Sparkles className="w-3.5 h-3.5 shrink-0" />
                         <span className="truncate">
-                          Note simulée · Coeff {String(sg.coef).replace('.', ',')}
+                          Note simulée · Coeff {formatDecimal(sg.coefficient)}
                         </span>
                       </div>
                       <div className="flex items-center gap-2 shrink-0">
                         <span className="font-bold text-accent tabular-nums">
-                          {String(sg.val).replace('.', ',')}/{sg.outOf}
+                          {formatDecimal(sg.value)}/{formatDecimal(sg.outOf)}
                         </span>
                         <button
                           type="button"
@@ -1837,13 +1851,22 @@ export const MobileGrades: React.FC<{
                       </div>
                     </div>
                   ))}
-                  {sa.real.map((g) => (
+                  {sa.grades.map((g) => (
                     <div key={g.id} className="px-4 py-2.5 flex items-center justify-between gap-2 text-xs">
                       <div className="min-w-0">
                         <div className="text-zinc-200 truncate">{g.comment || 'Évaluation'}</div>
+                        {g.commentaireSurNote && (
+                          <div className="text-[11px] text-zinc-300 italic">« {g.commentaireSurNote} »</div>
+                        )}
                         <div className="text-[10.5px] text-zinc-500">
-                          {formatDateShort(g.date)} · Coeff {g.coefficient}
+                          {formatDateShort(g.date)} · Coeff {formatDecimal(g.coefficient)}
                           {g.average !== undefined ? ` · Classe ${formatGradeNumber(g.average)}` : ''}
+                        </div>
+                        <div className="flex flex-wrap gap-1 mt-1 empty:hidden">
+                          {g.isBonus && <Tag className="bg-emerald-500/15 text-emerald-300">Bonus</Tag>}
+                          {g.isOptional && <Tag className="bg-sky-500/15 text-sky-300">Facultatif</Tag>}
+                          {g.subjectFile && <Attachment file={g.subjectFile} label="Sujet" />}
+                          {g.correctionFile && <Attachment file={g.correctionFile} label="Corrigé" />}
                         </div>
                       </div>
                       <div className="font-bold tabular-nums shrink-0">
@@ -1871,409 +1894,141 @@ export const MobileGrades: React.FC<{
 };
 
 /* ================= ATTENDANCE ================= */
-export const MobileAttendance: React.FC<{
-  attendance: AttendanceDTO | null;
-  periods: PeriodDTO[];
-  selectedPeriodId: string;
-  onSelectPeriod: (id: string) => void;
-}> = ({ attendance, periods, selectedPeriodId, onSelectPeriod }) => (
-  <div className="p-4 space-y-4">
-    <div className="flex items-center justify-between gap-2">
-      <h1 className="text-lg font-bold text-white">Vie scolaire</h1>
-      {periods.length > 0 && (
-        <MobileSelectSheet
-          title="Choisir la période"
-          value={selectedPeriodId}
-          options={periods.map((p) => ({
-            value: p.id,
-            label: p.name,
-            subtitle:
-              p.startDate && p.endDate
-                ? `${formatDateShort(p.startDate)} – ${formatDateShort(p.endDate)}`
-                : undefined,
-          }))}
-          onChange={(val) => onSelectPeriod(val)}
-        />
-      )}
+const AttendanceCard: React.FC<{
+  title: string;
+  detail: string;
+  status?: { label: string; className: string };
+  children?: React.ReactNode;
+}> = ({ title, detail, status, children }) => (
+  <div className="p-3.5 rounded-2xl bg-[#0E0E15] border border-white/[0.06] text-xs space-y-1">
+    <div className="flex justify-between gap-2">
+      <span className="font-semibold text-white">{title}</span>
+      {status && <span className={`shrink-0 ${status.className}`}>{status.label}</span>}
     </div>
-
-    <div className="grid grid-cols-2 gap-2.5 text-xs">
-      <div className="p-3.5 rounded-2xl bg-[#0E0E15] border border-white/[0.06]">
-        <div className="text-zinc-400">Absences</div>
-        <div className="text-xl font-bold text-rose-400 mt-1">{attendance?.absences.length ?? 0}</div>
-      </div>
-      <div className="p-3.5 rounded-2xl bg-[#0E0E15] border border-white/[0.06]">
-        <div className="text-zinc-400">Retards</div>
-        <div className="text-xl font-bold text-amber-400 mt-1">{attendance?.delays.length ?? 0}</div>
-      </div>
-    </div>
-
-    {(attendance?.absences ?? []).map((a) => (
-      <div key={a.id} className="p-3.5 rounded-2xl bg-[#0E0E15] border border-white/[0.06] text-xs space-y-1">
-        <div className="flex justify-between gap-2">
-          <span className="font-semibold text-white">{formatDateShort(a.startDate)}</span>
-          <span className={a.justified ? 'text-emerald-400' : 'text-rose-400'}>
-            {a.justified ? 'Justifiée' : 'Non justifiée'}
-          </span>
-        </div>
-        <div className="text-zinc-400">
-          {a.reason || 'Absence'} · {formatDurationMinutes(a.hoursMissed * 60 + a.minutesMissed)}
-        </div>
-      </div>
-    ))}
-
-    {(attendance?.delays ?? []).map((d) => (
-      <div key={d.id} className="p-3.5 rounded-2xl bg-[#0E0E15] border border-white/[0.06] text-xs space-y-1">
-        <div className="flex justify-between gap-2">
-          <span className="font-semibold text-white">Retard · {d.minutes} min</span>
-          <span className={d.justified ? 'text-emerald-400' : 'text-amber-400'}>
-            {d.justified ? 'Justifié' : 'Non justifié'}
-          </span>
-        </div>
-        <div className="text-zinc-400">{formatDateShort(d.date)} · {d.reason || d.justification || 'Non précisé'}</div>
-      </div>
-    ))}
+    <div className="text-zinc-400">{detail}</div>
+    {children}
   </div>
 );
 
-/* ================= INFOS, SONDAGES & DISCUSSIONS ================= */
-export const MobileMessages: React.FC<{
-  news: NewsItemDTO[];
-  discussions: DiscussionSummaryDTO[];
-  holidays?: HolidayDTO[];
-  onNewsDetailLoaded?: (item: NewsItemDTO) => void;
-  onDiscussionOpened?: (id: string) => void;
-  onRefresh: () => Promise<void>;
-}> = ({ news, discussions, holidays, onNewsDetailLoaded, onDiscussionOpened, onRefresh }) => {
-  const [sub, setSub] = useState<'news' | 'discussions'>('news');
-  const [openNews, setOpenNews] = useState<NewsItemDTO | null>(null);
-  const [loadingNewsDetail, setLoadingNewsDetail] = useState(false);
-  const [openDisc, setOpenDisc] = useState<DiscussionSummaryDTO | null>(null);
-  const [thread, setThread] = useState<DiscussionThreadDTO | null>(null);
-  const [reply, setReply] = useState('');
-  const [surveyDrafts, setSurveyDrafts] = useState<Record<string, { selectedAnswers?: number[]; textInputAnswer?: string }>>({});
+function describeAbsence({ startDate, endDate }: AbsenceDTO): string {
+  const from = new Date(startDate);
+  const to = new Date(endDate);
+  if (isSameDay(from, to)) {
+    return `${formatDateShort(startDate)}, ${formatTime(startDate)} – ${formatTime(endDate)}`;
+  }
+  return `Du ${formatDateShort(startDate)} au ${formatDateShort(endDate)}`;
+}
 
-  const unreadNewsCount = useMemo(() => news.filter((n) => !n.read).length, [news]);
-  const unreadDiscussionsCount = useMemo(
-    () => discussions.reduce((s, d) => s + d.numberOfMessagesUnread, 0),
-    [discussions]
-  );
-
-  useEffect(() => {
-    if (!openDisc) return;
-    if (openDisc.numberOfMessagesUnread > 0) {
-      onDiscussionOpened?.(openDisc.id);
-    }
-    mobilePronote.getDiscussionMessages(openDisc.id).then(setThread).catch(() => setThread(null));
-  }, [openDisc?.id, openDisc?.numberOfMessagesUnread, onDiscussionOpened]);
+export const MobileAttendance: React.FC<{
+  attendance: AttendanceDTO | null;
+  error?: string | null;
+  loading: boolean;
+  periods: PeriodDTO[];
+  selectedPeriodId: string;
+  onSelectPeriod: (id: string) => void;
+}> = ({ attendance, error, loading, periods, selectedPeriodId, onSelectPeriod }) => {
+  const { absences = [], delays = [], punishments = [], observations = [] } = attendance ?? {};
+  const counters = [
+    { label: 'Absences', count: absences.length, className: 'text-rose-400' },
+    { label: 'Retards', count: delays.length, className: 'text-amber-400' },
+    { label: 'Punitions', count: punishments.length, className: 'text-orange-400' },
+    { label: 'Observations', count: observations.length, className: 'text-sky-400' },
+  ];
 
   return (
     <div className="p-4 space-y-4">
       <div className="flex items-center justify-between gap-2">
-        <h1 className="text-lg font-bold text-white truncate">Infos & Messages</h1>
-        <div className="p-1 rounded-xl bg-[#0D0D13] border border-white/[0.06] flex gap-1 text-xs shrink-0">
-          <button
-            onClick={() => setSub('news')}
-            className={`px-2.5 py-1 rounded-lg font-semibold flex items-center gap-1.5 ${
-              sub === 'news' ? 'bg-accent text-black' : 'text-zinc-400'
-            }`}
-          >
-            <Bell className="w-3.5 h-3.5" />
-            <span>Infos</span>
-            {unreadNewsCount > 0 && (
-              <span
-                className={`min-w-[17px] h-[17px] px-1 rounded-full text-[10px] font-extrabold flex items-center justify-center tabular-nums ${
-                  sub === 'news' ? 'bg-black/20 text-black' : 'bg-accent text-black'
-                }`}
-              >
-                {unreadNewsCount > 99 ? '99+' : unreadNewsCount}
-              </span>
-            )}
-          </button>
-          <button
-            onClick={() => setSub('discussions')}
-            className={`px-2.5 py-1 rounded-lg font-semibold flex items-center gap-1.5 ${
-              sub === 'discussions' ? 'bg-accent text-black' : 'text-zinc-400'
-            }`}
-          >
-            <MessageSquare className="w-3.5 h-3.5" />
-            <span>Messages</span>
-            {unreadDiscussionsCount > 0 && (
-              <span
-                className={`min-w-[17px] h-[17px] px-1 rounded-full text-[10px] font-extrabold flex items-center justify-center tabular-nums ${
-                  sub === 'discussions' ? 'bg-black/20 text-black' : 'bg-accent text-black'
-                }`}
-              >
-                {unreadDiscussionsCount > 99 ? '99+' : unreadDiscussionsCount}
-              </span>
-            )}
-          </button>
-        </div>
+        <h1 className="text-lg font-bold text-white">Vie scolaire</h1>
+        {periods.length > 0 && (
+          <MobileSelectSheet
+            title="Choisir la période"
+            value={selectedPeriodId}
+            options={periods.map((p) => ({
+              value: p.id,
+              label: p.name,
+              subtitle: `${formatDateShort(p.startDate)} – ${formatDateShort(p.endDate)}`,
+            }))}
+            onChange={onSelectPeriod}
+          />
+        )}
       </div>
 
-      <MobileRightToDisconnectNote holidays={holidays} />
-
-      {sub === 'news' ? (
-        news.length === 0 ? (
-          <div className="py-14 text-center text-xs text-zinc-500">Aucune info ou sondage.</div>
+      {!attendance ? (
+        error ? (
+          <LoadError message={error} onRetry={() => onSelectPeriod(selectedPeriodId)} />
         ) : (
-          <div className="space-y-2.5">
-            {news.map((item) => (
-              <button
-                key={item.id}
-                onClick={async () => {
-                  setOpenNews(item);
-                  let active = item;
-                  const missingBody =
-                    item.is === 'information'
-                      ? !item.content?.trim()
-                      : !(item.questions ?? []).some((q) => q.content?.trim() || q.choices.length > 0);
-                  if (item.needsDetail || missingBody) {
-                    setLoadingNewsDetail(true);
-                    try {
-                      const full = await mobilePronote.getNewsDetail(item.id);
-                      if (full) {
-                        active = full;
-                        setOpenNews(full);
-                        onNewsDetailLoaded?.(full);
-                      }
-                    } finally {
-                      setLoadingNewsDetail(false);
-                    }
-                  }
-                  if (!active.read) {
-                    onNewsDetailLoaded?.({ ...active, read: true });
-                    mobilePronote.markNewsRead(active.id).catch(() => {});
-                  }
-                  if (active.is === 'survey' && active.questions) {
-                    const init: Record<string, { selectedAnswers?: number[]; textInputAnswer?: string }> = {};
-                    for (const q of active.questions) {
-                      init[q.id] = { selectedAnswers: q.selectedAnswers ?? [], textInputAnswer: q.textInputAnswer ?? '' };
-                    }
-                    setSurveyDrafts(init);
-                  }
-                }}
-                className="w-full p-3.5 rounded-2xl bg-[#0F0F17] border border-white/[0.06] text-left space-y-1"
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-1.5 min-w-0">
-                    {!item.read && <span className="w-2 h-2 rounded-full bg-accent shrink-0" />}
-                    <span className="text-sm font-bold text-white truncate">{item.title}</span>
-                  </div>
-                  <span className="text-[10.5px] text-zinc-500 shrink-0">
-                    {formatDateRelative(item.creationDate)}
-                  </span>
-                </div>
-                <div className="flex items-center justify-between text-[11px] text-zinc-400">
-                  <span className="truncate">{item.author}</span>
-                  <span className="px-1.5 py-0.5 rounded bg-white/[0.06] text-[10px]">
-                    {item.is === 'survey' ? 'Sondage' : item.category}
-                  </span>
-                </div>
-              </button>
-            ))}
+          <div className="py-14 text-center text-xs text-zinc-500">
+            {loading ? 'Chargement…' : 'Aucune donnée.'}
           </div>
         )
       ) : (
-        <div className="space-y-2.5">
-          {discussions.length === 0 ? (
-            <div className="py-14 text-center text-xs text-zinc-500">Aucune discussion.</div>
-          ) : (
-            discussions.map((d) => (
-              <button
-                key={d.id}
-                onClick={() => setOpenDisc(d)}
-                className="w-full p-3.5 rounded-2xl bg-[#0F0F17] border border-white/[0.06] text-left space-y-1"
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-1.5 min-w-0">
-                    {d.numberOfMessagesUnread > 0 && (
-                      <span className="min-w-[18px] h-[18px] px-1 rounded-full bg-accent text-black text-[10px] font-extrabold flex items-center justify-center tabular-nums shrink-0">
-                        {d.numberOfMessagesUnread > 99 ? '99+' : d.numberOfMessagesUnread}
-                      </span>
-                    )}
-                    <span className="text-sm font-bold text-white truncate">{d.subject}</span>
-                  </div>
-                  <span className="text-[10.5px] text-zinc-500 shrink-0">{formatDateRelative(d.date)}</span>
-                </div>
-                <div className="text-xs text-zinc-400 truncate">{d.creator}</div>
-              </button>
-            ))
-          )}
-        </div>
-      )}
-
-      {/* Open News / Survey Modal (portaled to document.body) */}
-      {openNews &&
-        createPortal(
-          <div className="fixed inset-0 z-[60] bg-[#060608] flex flex-col safe-top safe-bottom">
-          <div className="p-4 border-b border-white/[0.06] flex items-center justify-between gap-2">
-            <h2 className="text-sm font-bold text-white truncate">{openNews.title}</h2>
-            <button onClick={() => setOpenNews(null)} className="p-1.5 text-zinc-400">
-              <X className="w-5 h-5" />
-            </button>
-          </div>
-          <div className="flex-1 overflow-y-auto p-4 space-y-4">
-            <div className="text-xs text-zinc-400">
-              {openNews.author} · {formatDateFull(openNews.creationDate)}
-            </div>
-            {loadingNewsDetail ? (
-              <div className="flex items-center gap-2 text-xs text-zinc-400 py-4">
-                <Loader2 className="w-4 h-4 text-accent animate-spin" />
-                Chargement du message…
-              </div>
-            ) : openNews.is === 'information' ? (
-              <>
-                {openNews.content?.trim() ? (
-                  <div
-                    className="pronote-html"
-                    dangerouslySetInnerHTML={{ __html: sanitizeHtml(openNews.content) }}
-                  />
-                ) : openNews.attachments.length === 0 ? (
-                  <p className="text-xs text-zinc-500 italic">
-                    Aucun texte supplémentaire pour cette information.
-                  </p>
-                ) : null}
-                {openNews.needToAcknowledge && !openNews.acknowledged && (
-                  <button
-                    onClick={async () => {
-                      await mobilePronote.acknowledgeNews(openNews.id);
-                      await onRefresh();
-                      setOpenNews(null);
-                    }}
-                    className="w-full py-2.5 rounded-xl bg-accent text-black text-xs font-bold"
-                  >
-                    J'ai pris connaissance
-                  </button>
-                )}
-              </>
-            ) : (
-              <div className="space-y-3">
-                {(openNews.questions ?? []).map((q) => {
-                  const d = surveyDrafts[q.id] ?? { selectedAnswers: [], textInputAnswer: '' };
-                  return (
-                    <div key={q.id} className="p-3.5 rounded-xl bg-[#101018] border border-white/[0.06] space-y-2.5">
-                      <div className="text-xs font-bold text-white">{q.fullTitle || q.title}</div>
-                      {q.content && (
-                        <div className="pronote-html" dangerouslySetInnerHTML={{ __html: sanitizeHtml(q.content) }} />
-                      )}
-                      {q.choices.map((c) => {
-                        const sel = (d.selectedAnswers ?? []).includes(c.position);
-                        return (
-                          <button
-                            key={c.position}
-                            onClick={() =>
-                              setSurveyDrafts((prev) => ({
-                                ...prev,
-                                [q.id]: {
-                                  ...prev[q.id],
-                                  selectedAnswers:
-                                    q.kind === 2
-                                      ? [c.position]
-                                      : sel
-                                      ? (prev[q.id]?.selectedAnswers ?? []).filter((x) => x !== c.position)
-                                      : [...(prev[q.id]?.selectedAnswers ?? []), c.position],
-                                },
-                              }))
-                            }
-                            className={`w-full p-2.5 rounded-xl border text-left text-xs flex items-center gap-2 ${
-                              sel ? 'bg-accent/15 border-accent text-white' : 'bg-[#09090E] border-white/[0.06] text-zinc-300'
-                            }`}
-                          >
-                            <Check className={`w-3.5 h-3.5 ${sel ? 'text-accent' : 'opacity-20'}`} />
-                            {c.value}
-                          </button>
-                        );
-                      })}
-                    </div>
-                  );
-                })}
-                <button
-                  onClick={async () => {
-                    await mobilePronote.answerSurvey(
-                      openNews.id,
-                      (openNews.questions ?? []).map((q) => ({
-                        questionId: q.id,
-                        selectedAnswers: surveyDrafts[q.id]?.selectedAnswers,
-                        textInputAnswer: surveyDrafts[q.id]?.textInputAnswer,
-                      }))
-                    );
-                    await onRefresh();
-                    setOpenNews(null);
-                  }}
-                  className="w-full py-2.5 rounded-xl bg-accent text-black text-xs font-bold"
-                >
-                  Valider mes réponses
-                </button>
-              </div>
-            )}
-            {openNews.attachments.length > 0 && (
-              <div className="flex flex-wrap gap-2 pt-2">
-                {openNews.attachments.map((att) => (
-                  <button
-                    key={att.id}
-                    onClick={() => openExternalUrl(att.url)}
-                    className="px-3 py-1.5 rounded-xl bg-white/[0.06] text-xs text-zinc-200 inline-flex items-center gap-1.5"
-                  >
-                    <Paperclip className="w-3.5 h-3.5 text-accent" />
-                    {att.name}
-                  </button>
-                ))}
-              </div>
-            )}
-          </div>
-        </div>,
-          document.body
-        )}
-
-      {/* Open Discussion Thread (portaled to document.body) */}
-      {openDisc &&
-        createPortal(
-          <div className="fixed inset-0 z-[60] bg-[#060608] flex flex-col safe-top safe-bottom">
-          <div className="p-4 border-b border-white/[0.06] flex items-center justify-between gap-2">
-            <h2 className="text-sm font-bold text-white truncate">{openDisc.subject}</h2>
-            <button onClick={() => setOpenDisc(null)} className="p-1.5 text-zinc-400">
-              <X className="w-5 h-5" />
-            </button>
-          </div>
-          <div className="flex-1 overflow-y-auto p-4 space-y-3">
-            {(thread?.messages ?? []).map((m) => (
-              <div
-                key={m.id}
-                className={`p-3 rounded-2xl border max-w-[88%] ${
-                  m.isSelf ? 'ml-auto bg-accent/15 border-accent/25' : 'bg-[#12121B] border-white/[0.06]'
-                }`}
-              >
-                <div className="text-[10.5px] text-zinc-400 mb-1">{m.authorName}</div>
-                <div className="pronote-html" dangerouslySetInnerHTML={{ __html: sanitizeHtml(m.content) }} />
+        <>
+          <div className="grid grid-cols-2 gap-2.5 text-xs">
+            {counters.map((c) => (
+              <div key={c.label} className="p-3.5 rounded-2xl bg-[#0E0E15] border border-white/[0.06]">
+                <div className="text-zinc-400">{c.label}</div>
+                <div className={`text-xl font-bold mt-1 ${c.className}`}>{c.count}</div>
               </div>
             ))}
           </div>
-          {thread?.canReply && (
-            <form
-              onSubmit={async (e) => {
-                e.preventDefault();
-                if (!reply.trim()) return;
-                await mobilePronote.sendDiscussionReply(openDisc.id, reply.trim());
-                setReply('');
-                setThread(await mobilePronote.getDiscussionMessages(openDisc.id));
-              }}
-              className="p-3 border-t border-white/[0.06] flex gap-2"
-            >
-              <input
-                value={reply}
-                onChange={(e) => setReply(e.target.value)}
-                placeholder="Répondre…"
-                className="flex-1 px-3 py-2 rounded-xl bg-[#13131C] border border-white/[0.08] text-xs text-white"
-              />
-              <button type="submit" className="px-3.5 rounded-xl bg-accent text-black">
-                <Send className="w-4 h-4" />
-              </button>
-            </form>
+
+          {counters.every((c) => c.count === 0) && (
+            <div className="rounded-2xl bg-[#0D0D13] border border-white/[0.06] py-12 text-center space-y-2">
+              <CheckCircle2 className="w-8 h-8 text-emerald-500/70 mx-auto" />
+              <p className="text-xs text-zinc-400">Rien à signaler sur cette période.</p>
+            </div>
           )}
-        </div>,
-          document.body
-        )}
+
+          {absences.map((a) => (
+            <AttendanceCard
+              key={a.id}
+              title={describeAbsence(a)}
+              detail={`${a.reason || 'Motif non renseigné'} · ${formatDurationMinutes(
+                a.hoursMissed * 60 + a.minutesMissed
+              )}`}
+              status={
+                a.justified
+                  ? { label: 'Justifiée', className: 'text-emerald-400' }
+                  : { label: 'Non justifiée', className: 'text-rose-400' }
+              }
+            />
+          ))}
+          {delays.map((d) => (
+            <AttendanceCard
+              key={d.id}
+              title={`Retard · ${d.minutes} min`}
+              detail={`${formatDateShort(d.date)} · ${d.reason || d.justification || 'Motif non renseigné'}`}
+              status={
+                d.justified
+                  ? { label: 'Justifié', className: 'text-emerald-400' }
+                  : { label: 'Non justifié', className: 'text-amber-400' }
+              }
+            />
+          ))}
+          {punishments.map((p) => (
+            <AttendanceCard
+              key={p.id}
+              title={p.title}
+              detail={[formatDateShort(p.dateGiven), `par ${p.giver}`, ...p.reasons].join(' · ')}
+              status={
+                p.durationMinutes > 0
+                  ? { label: formatDurationMinutes(p.durationMinutes), className: 'text-orange-300' }
+                  : undefined
+              }
+            >
+              {p.workToDo && <div className="text-zinc-400">Travail : {p.workToDo}</div>}
+              {p.circumstances && <div className="text-zinc-400">Circonstances : {p.circumstances}</div>}
+            </AttendanceCard>
+          ))}
+          {observations.map((o) => (
+            <AttendanceCard
+              key={o.id}
+              title={o.name}
+              detail={[formatDateShort(o.date), o.subject, o.reason].filter(Boolean).join(' · ')}
+            />
+          ))}
+        </>
+      )}
     </div>
   );
 };
@@ -2288,6 +2043,7 @@ const MobileMealCard: React.FC<{ kind: 'lunch' | 'dinner'; meal?: MealDTO }> = (
         { label: 'Accompagnement', items: meal.side },
         { label: 'Fromage', items: meal.fromage },
         { label: 'Dessert', items: meal.dessert },
+        { label: 'Boisson', items: meal.drink },
       ].filter((c) => c.items.length > 0)
     : [];
   return (
@@ -2311,6 +2067,18 @@ const MobileMealCard: React.FC<{ kind: 'lunch' | 'dinner'; meal?: MealDTO }> = (
             {c.items.map((f, i) => (
               <div key={i} className="text-zinc-100">
                 {f.name}
+                <span className="flex flex-wrap gap-1 my-0.5 empty:hidden">
+                  {f.labels.map((l) => (
+                    <Tag key={l.name} className="bg-emerald-500/15 text-emerald-300">
+                      {l.name}
+                    </Tag>
+                  ))}
+                  {f.allergens.map((a) => (
+                    <Tag key={a.name} className="bg-rose-500/12 text-rose-300">
+                      {a.name}
+                    </Tag>
+                  ))}
+                </span>
               </div>
             ))}
           </div>
@@ -2321,12 +2089,17 @@ const MobileMealCard: React.FC<{ kind: 'lunch' | 'dinner'; meal?: MealDTO }> = (
 };
 
 export const MobileMenus: React.FC<{
-  menus: MenuDayDTO[];
+  menus: MenuDayDTO[] | null;
+  error?: string | null;
+  loading: boolean;
   selectedDate: Date;
   onChangeDate: (d: Date) => void;
-}> = ({ menus, selectedDate, onChangeDate }) => {
+}> = ({ menus, error, loading, selectedDate, onChangeDate }) => {
   const [filter, setFilter] = useState<'both' | 'lunch' | 'dinner'>('both');
-  const hasDinner = menus.some((d) => Boolean(d.dinner));
+  const [showPast, setShowPast] = useState(false);
+  const days = menus ?? [];
+  const { past, upcoming } = splitPastDays(days);
+  const hasDinner = days.some((d) => Boolean(d.dinner));
 
   const shift = (delta: number) => {
     const n = new Date(selectedDate);
@@ -2342,8 +2115,11 @@ export const MobileMenus: React.FC<{
           <button onClick={() => shift(-1)} className="p-1 text-zinc-400">
             <ChevronLeft className="w-4 h-4" />
           </button>
-          <button onClick={() => onChangeDate(new Date())} className="px-2 text-[11px] text-zinc-200">
-            Sem.
+          <button
+            onClick={() => onChangeDate(getInitialSchoolDate())}
+            className="px-2 text-[11px] font-medium text-zinc-200"
+          >
+            Sem. du {formatDateShort(getMondayOfWeek(selectedDate).toISOString())}
           </button>
           <button onClick={() => shift(1)} className="p-1 text-zinc-400">
             <ChevronRight className="w-4 h-4" />
@@ -2372,18 +2148,36 @@ export const MobileMenus: React.FC<{
         </button>
       </div>
 
-      {menus.length === 0 ? (
-        <div className="py-14 text-center text-xs text-zinc-500">Aucun menu cette semaine.</div>
+      {!menus && error ? (
+        <LoadError message={error} onRetry={() => onChangeDate(selectedDate)} />
+      ) : days.length === 0 ? (
+        <div className="py-14 text-center text-xs text-zinc-500">
+          {loading ? 'Chargement…' : 'Aucun menu cette semaine.'}
+        </div>
       ) : (
-        menus.map((day) => (
-          <div key={day.date} className="space-y-2.5">
-            <div className="text-xs font-bold text-zinc-300">{formatDateFull(day.date)}</div>
-            {(filter === 'both' || filter === 'lunch') && <MobileMealCard kind="lunch" meal={day.lunch} />}
-            {((filter === 'both' && hasDinner) || filter === 'dinner') && (
-              <MobileMealCard kind="dinner" meal={day.dinner} />
-            )}
-          </div>
-        ))
+        <>
+          {past.length > 0 && !showPast && (
+            <button onClick={() => setShowPast(true)} className="text-[11.5px] font-medium text-zinc-400">
+              Voir aussi le début de la semaine ({past.length} {past.length > 1 ? 'jours' : 'jour'})
+            </button>
+          )}
+          {(showPast ? days : upcoming).map((day) => (
+            <div key={day.date} className="space-y-2.5">
+              <div className="text-xs font-bold text-zinc-300">
+                {formatDateFull(day.date)}
+                {isSameDay(new Date(day.date), new Date()) && (
+                  <span className="ml-2 text-accent">Aujourd'hui</span>
+                )}
+              </div>
+              {(filter === 'both' || filter === 'lunch') && (
+                <MobileMealCard kind="lunch" meal={day.lunch} />
+              )}
+              {((filter === 'both' && hasDinner) || filter === 'dinner') && (
+                <MobileMealCard kind="dinner" meal={day.dinner} />
+              )}
+            </div>
+          ))}
+        </>
       )}
     </div>
   );
@@ -2394,17 +2188,14 @@ export const MobileSettingsView: React.FC<{
   profile: StudentProfile;
   settings: MobileSettings;
   checkingUpdate: boolean;
-  updateMsg: string | null;
+  updateFeedback: { text: string; isError: boolean } | null;
   onUpdateSettings: (partial: Partial<MobileSettings>) => void;
   onCheckUpdate: () => void;
   onLogout: () => void;
-}> = ({ profile, settings, checkingUpdate, updateMsg, onUpdateSettings, onCheckUpdate, onLogout }) => {
+}> = ({ profile, settings, checkingUpdate, updateFeedback, onUpdateSettings, onCheckUpdate, onLogout }) => {
   const activeHex = resolveMobileAccentHex(settings);
-  const [hexInput, setHexInput] = useState(settings.customAccentHex || activeHex);
-
-  useEffect(() => {
-    setHexInput(settings.customAccentHex || activeHex);
-  }, [settings.customAccentHex, activeHex]);
+  const [hexInput, setHexInput] = useState(activeHex);
+  useEffect(() => setHexInput(activeHex), [activeHex]);
 
   const backgrounds: Array<{ id: BackgroundTheme; label: string; swatch: string }> = [
     { id: 'obsidian', label: 'Obsidian', swatch: '#07070A' },
@@ -2485,7 +2276,7 @@ export const MobileSettingsView: React.FC<{
             <Eye className="w-3.5 h-3.5" /> Aperçu en direct
           </span>
           <span className="px-2 py-0.5 rounded-full bg-accent text-black text-[10px] font-bold">
-            Noctis v{getAppVersion()}
+            Noctis v{APP_VERSION}
           </span>
         </div>
         <div className="p-3 rounded-xl bg-[#13131D] border border-white/[0.07] flex items-center gap-3">
@@ -2796,7 +2587,7 @@ export const MobileSettingsView: React.FC<{
       <div className="p-4 rounded-2xl bg-[#0D0D14] border border-white/[0.06] space-y-3">
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2 text-xs font-semibold text-white">
-            <DownloadCloud className="w-4 h-4 text-accent" /> Noctis Android v{getAppVersion()}
+            <DownloadCloud className="w-4 h-4 text-accent" /> Noctis Android v{APP_VERSION}
           </div>
           <button
             onClick={onCheckUpdate}
@@ -2807,7 +2598,11 @@ export const MobileSettingsView: React.FC<{
             Vérifier
           </button>
         </div>
-        {updateMsg && <div className="text-xs text-emerald-300">{updateMsg}</div>}
+        {updateFeedback && (
+          <div className={`text-xs ${updateFeedback.isError ? 'text-amber-300' : 'text-emerald-300'}`}>
+            {updateFeedback.text}
+          </div>
+        )}
       </div>
 
       {/* Account */}

@@ -1,5 +1,4 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import jsQR from 'jsqr';
 import {
   QrCode,
   KeyRound,
@@ -13,6 +12,7 @@ import {
   ShieldCheck,
   Download,
   Smartphone,
+  Sparkles,
   X,
   Lock,
   ExternalLink,
@@ -20,185 +20,168 @@ import {
   ClipboardPaste,
   School,
 } from 'lucide-react';
+import { describeError } from '@shared/errors';
+import { parsePronoteUrl } from '@shared/school-search';
 import type {
   AuthResult,
   SchoolSearchResult,
   SecurityChallengeDTO,
   StudentProfile,
 } from '@shared/types';
+import type { LoginNotice } from '@/hooks/useSchoolData';
+import {
+  decodeQRFromImageBlob,
+  parsePronoteQRText,
+  scanVideoForQR,
+  type PronoteQRPayload,
+} from '@/utils/qr';
 import {
   getWebRememberMe,
-  inspectWebPronoteInstance,
+  hasSavedWebSession,
+  inspectWebSchool,
   setWebRememberMe,
-  type WebSchoolInstanceInfo,
+  type WebSchool,
 } from '../webPronoteBridge';
 
-interface ParsedQR {
-  jeton: string;
-  login: string;
-  url: string;
-}
-
 interface WebLoginViewProps {
+  /** Pourquoi l'élève se retrouve ici : session expirée, code PIN demandé… */
+  notice?: LoginNotice | null;
   onAuthenticated: (profile: StudentProfile) => void;
 }
 
-function tryParseQrPayload(raw: string): ParsedQR | null {
-  try {
-    const obj = JSON.parse(raw.trim());
-    if (
-      obj &&
-      typeof obj.jeton === 'string' &&
-      typeof obj.login === 'string' &&
-      typeof obj.url === 'string'
-    ) {
-      return { jeton: obj.jeton, login: obj.login, url: obj.url };
-    }
-  } catch {
-    // not valid JSON
-  }
-  return null;
-}
+const FIELD_CLASS =
+  'w-full px-3.5 py-2.5 rounded-xl bg-[#08080D] border border-white/[0.1] text-sm text-white placeholder:text-zinc-500 focus:outline-none focus:border-accent';
 
-export const WebLoginView: React.FC<WebLoginViewProps> = ({ onAuthenticated }) => {
-  // Flow step: 'pick' (search school) | 'ent-qr' (ENT school detected -> open ENT + QR) | 'direct' (non-ENT school -> ID/pass) | 'quick-qr' (already have QR)
-  const [step, setStep] = useState<'pick' | 'ent-qr' | 'direct' | 'quick-qr'>('pick');
+export const WebLoginView: React.FC<WebLoginViewProps> = ({ notice, onAuthenticated }) => {
+  /** 'pick' : choix de l'établissement · 'qr' : QR Code (avec ou sans établissement) · 'direct' : identifiants */
+  const [step, setStep] = useState<'pick' | 'qr' | 'direct'>('pick');
 
-  // School search & inspection state
+  // Établissement
   const [schoolQuery, setSchoolQuery] = useState('');
   const [schoolResults, setSchoolResults] = useState<SchoolSearchResult[]>([]);
   const [searchingSchools, setSearchingSchools] = useState(false);
   const [inspectingSchool, setInspectingSchool] = useState(false);
-  const [selectedSchool, setSelectedSchool] = useState<WebSchoolInstanceInfo | null>(null);
+  const [selectedSchool, setSelectedSchool] = useState<WebSchool | null>(null);
 
-  // QR Code state
-  const [qrData, setQrData] = useState<ParsedQR | null>(null);
-  const [qrRawText, setQrRawText] = useState('');
+  // QR Code
+  const [qrData, setQrData] = useState<PronoteQRPayload | null>(null);
   const [showManualJson, setShowManualJson] = useState(false);
   const [dragOver, setDragOver] = useState(false);
   const [pin, setPin] = useState('');
   const [cameraOpen, setCameraOpen] = useState(false);
   const [cameraError, setCameraError] = useState<string | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
-  const streamRef = useRef<MediaStream | null>(null);
-  const rafRef = useRef<number | null>(null);
   const pinInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Direct credentials state
+  // Identifiants directs
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
-  const [rememberMe, setRememberMe] = useState(() => getWebRememberMe());
+  const [rememberMe, setRememberMe] = useState(getWebRememberMe);
 
-  // Shared auth / 2FA state
+  // Commun
   const [submitting, setSubmitting] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [challenge, setChallenge] = useState<SecurityChallengeDTO | null>(null);
+  const [error, setError] = useState<string | null>(notice?.error ?? null);
+  const [challenge, setChallenge] = useState<SecurityChallengeDTO | null>(notice?.challenge ?? null);
   const [challengePin, setChallengePin] = useState('');
   const [challengeDevice, setChallengeDevice] = useState('Noctis Web');
 
-  const stopCamera = useCallback(() => {
-    if (rafRef.current !== null) {
-      cancelAnimationFrame(rafRef.current);
-      rafRef.current = null;
-    }
-    if (streamRef.current) {
-      streamRef.current.getTracks().forEach((t) => t.stop());
-      streamRef.current = null;
-    }
-    setCameraOpen(false);
-  }, []);
-
-  useEffect(() => {
-    return () => stopCamera();
-  }, [stopCamera]);
-
-  const decodeQrFromFile = useCallback((file: File) => {
+  const acceptQr = useCallback((payload: PronoteQRPayload) => {
+    setQrData(payload);
     setError(null);
-    const reader = new FileReader();
-    reader.onload = () => {
-      const img = new Image();
-      img.onload = () => {
-        const maxDim = 1400;
-        const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
-        const w = Math.max(1, Math.round(img.width * scale));
-        const h = Math.max(1, Math.round(img.height * scale));
-        const canvas = document.createElement('canvas');
-        canvas.width = w;
-        canvas.height = h;
-        const ctx = canvas.getContext('2d', { willReadFrequently: true });
-        if (!ctx) return;
-        ctx.drawImage(img, 0, 0, w, h);
-        const imgData = ctx.getImageData(0, 0, w, h);
-        const decoded = jsQR(imgData.data, w, h, { inversionAttempts: 'attemptBoth' });
-        if (!decoded?.data) {
-          setError(
-            "Aucun QR Code PRONOTE détecté sur cette image. Essaie de recadrer autour du QR Code."
-          );
-          return;
-        }
-        const parsed = tryParseQrPayload(decoded.data);
-        if (!parsed) {
-          setError("Ce QR Code n'est pas un QR Code PRONOTE valide.");
-          return;
-        }
-        setQrData(parsed);
-        setQrRawText(decoded.data);
-        setTimeout(() => pinInputRef.current?.focus(), 60);
-      };
-      img.src = String(reader.result || '');
-    };
-    reader.readAsDataURL(file);
+    setTimeout(() => pinInputRef.current?.focus(), 60);
   }, []);
 
-  // Global Ctrl+V paste support for screenshots (Win+Shift+S -> Ctrl+V directly!)
+  const readQrImage = useCallback(
+    async (image: Blob) => {
+      setError(null);
+      const found = await decodeQRFromImageBlob(image);
+      if (found) acceptQr(found);
+      else setError('Aucun QR Code PRONOTE lisible sur cette image. Recadre autour du QR Code et réessaie.');
+    },
+    [acceptQr]
+  );
+
+  // Ctrl+V direct d'une capture d'écran (Win+Shift+S)
   useEffect(() => {
-    if (step !== 'ent-qr' && step !== 'quick-qr') return;
+    if (step !== 'qr') return;
     const onPaste = (e: ClipboardEvent) => {
-      const items = e.clipboardData?.items;
-      if (!items) return;
-      for (const item of Array.from(items)) {
-        if (item.type.startsWith('image/')) {
-          const file = item.getAsFile();
-          if (file) {
-            e.preventDefault();
-            decodeQrFromFile(file);
-            return;
-          }
-        }
+      const image = Array.from(e.clipboardData?.items ?? [])
+        .find((item) => item.type.startsWith('image/'))
+        ?.getAsFile();
+      if (image) {
+        e.preventDefault();
+        void readQrImage(image);
+        return;
       }
-      const text = e.clipboardData?.getData('text/plain');
-      if (text) {
-        const parsed = tryParseQrPayload(text);
-        if (parsed) {
-          e.preventDefault();
-          setQrData(parsed);
-          setQrRawText(text);
-          setError(null);
-          setTimeout(() => pinInputRef.current?.focus(), 60);
-        }
+      const parsed = parsePronoteQRText(e.clipboardData?.getData('text/plain') ?? '');
+      if (parsed) {
+        e.preventDefault();
+        acceptQr(parsed);
       }
     };
     window.addEventListener('paste', onPaste);
     return () => window.removeEventListener('paste', onPaste);
-  }, [step, decodeQrFromFile]);
+  }, [step, acceptQr, readQrImage]);
 
-  // Debounced French school search via data.education.gouv.fr + PRONOTE geolocation
   useEffect(() => {
-    if (step !== 'pick') return;
+    if (!cameraOpen) return;
+    let cancelled = false;
+    let stream: MediaStream | null = null;
+    let stopScan = () => {};
+    void (async () => {
+      try {
+        if (!navigator.mediaDevices?.getUserMedia) throw new DOMException('', 'NotFoundError');
+        const opened = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: { ideal: 'environment' } },
+        });
+        if (cancelled) {
+          // Refermée pendant la demande d'autorisation : ne pas laisser la caméra allumée
+          opened.getTracks().forEach((track) => track.stop());
+          return;
+        }
+        stream = opened;
+        const video = videoRef.current!;
+        video.srcObject = stream;
+        await video.play().catch(() => {});
+        if (cancelled) return;
+        stopScan = scanVideoForQR(video, (payload) => {
+          setCameraOpen(false);
+          acceptQr(payload);
+        });
+      } catch (err) {
+        if (cancelled) return;
+        setCameraOpen(false);
+        setCameraError(
+          err instanceof DOMException && err.name === 'NotFoundError'
+            ? "Aucune caméra détectée sur cet appareil. Fais une capture d'écran (Win+Shift+S), puis clique sur « Coller » ou « Importer »."
+            : 'Accès à la caméra refusé par le navigateur. Autorise-la, ou utilise « Coller » / « Importer ».'
+        );
+      }
+    })();
+    return () => {
+      cancelled = true;
+      stopScan();
+      stream?.getTracks().forEach((track) => track.stop());
+    };
+  }, [cameraOpen, acceptQr]);
+
+  const typedUrl = parsePronoteUrl(schoolQuery);
+
+  // Recherche d'établissement pendant la frappe
+  useEffect(() => {
     const q = schoolQuery.trim();
-    if (q.length < 2 || /^https?:\/\//i.test(q)) {
+    if (step !== 'pick' || q.length < 2 || parsePronoteUrl(q)) {
       setSchoolResults([]);
+      setSearchingSchools(false);
       return;
     }
     let cancelled = false;
+    setSearchingSchools(true);
     const timer = setTimeout(async () => {
-      setSearchingSchools(true);
-      try {
-        const list = await window.pronoteAPI.auth.searchSchools(q);
-        if (!cancelled) setSchoolResults(list);
-      } finally {
-        if (!cancelled) setSearchingSchools(false);
-      }
+      const list = await window.pronoteAPI.auth.searchSchools(q).catch(() => []);
+      if (cancelled) return;
+      setSchoolResults(list);
+      setSearchingSchools(false);
     }, 320);
     return () => {
       cancelled = true;
@@ -206,247 +189,123 @@ export const WebLoginView: React.FC<WebLoginViewProps> = ({ onAuthenticated }) =
     };
   }, [schoolQuery, step]);
 
-  const handleSelectSchool = async (nameFallback: string, url: string) => {
+  const selectSchool = async (name: string, url: string) => {
     setError(null);
     setInspectingSchool(true);
-    setSchoolResults([]);
-    try {
-      const info = await inspectWebPronoteInstance(url);
-      setSelectedSchool({
-        ...info,
-        name: info.name || nameFallback,
-      });
-      if (info.casURL) {
-        setStep('ent-qr');
-      } else {
-        setStep('direct');
-      }
-    } catch {
-      const cleaned = url.replace(/\/$/, '');
-      setSelectedSchool({
-        name: nameFallback || cleaned,
-        url: cleaned,
-        eleveUrl: `${cleaned}/eleve.html`,
-      });
-      setStep('direct');
-    } finally {
-      setInspectingSchool(false);
-    }
+    const info = await inspectWebSchool(url).catch((err: unknown) => {
+      setError(describeError(err));
+      return null;
+    });
+    setSelectedSchool({ name: info?.name || name, url, casHost: info?.casHost });
+    setStep(info?.casHost ? 'qr' : 'direct');
+    setInspectingSchool(false);
   };
 
-  const handleDirectUrlSubmit = async (e: React.FormEvent) => {
+  const submitSchool = (e: React.FormEvent) => {
     e.preventDefault();
-    const q = schoolQuery.trim();
-    if (/^https?:\/\//i.test(q) || q.includes('index-education.net')) {
-      const fullUrl = /^https?:\/\//i.test(q) ? q : `https://${q}`;
-      await handleSelectSchool(q, fullUrl);
-    } else if (schoolResults.length === 1) {
-      await handleSelectSchool(schoolResults[0].name, schoolResults[0].url);
-    }
+    if (typedUrl) void selectSchool(typedUrl.replace(/^https?:\/\//, ''), typedUrl);
+    else if (schoolResults.length === 1) void selectSchool(schoolResults[0].name, schoolResults[0].url);
   };
 
-  const startCamera = async () => {
-    setError(null);
-    setCameraError(null);
-    if (!navigator.mediaDevices?.getUserMedia) {
-      setCameraError(
-        "Aucune caméra disponible sur ce navigateur. Utilise « Importer une capture » ou « Coller »."
-      );
-      return;
-    }
-    try {
-      let stream: MediaStream;
-      try {
-        stream = await navigator.mediaDevices.getUserMedia({
-          video: { facingMode: { ideal: 'environment' } },
-          audio: false,
-        });
-      } catch {
-        stream = await navigator.mediaDevices.getUserMedia({
-          video: true,
-          audio: false,
-        });
-      }
-      streamRef.current = stream;
-      setCameraOpen(true);
-
-      requestAnimationFrame(() => {
-        const video = videoRef.current;
-        if (!video) return;
-        video.srcObject = stream;
-        video.play().catch(() => {});
-
-        const canvas = document.createElement('canvas');
-        const ctx = canvas.getContext('2d', { willReadFrequently: true });
-
-        const tick = () => {
-          if (!videoRef.current || !streamRef.current) return;
-          if (video.readyState === video.HAVE_ENOUGH_DATA && ctx) {
-            const w = video.videoWidth;
-            const h = video.videoHeight;
-            if (w > 0 && h > 0) {
-              canvas.width = w;
-              canvas.height = h;
-              ctx.drawImage(video, 0, 0, w, h);
-              const imgData = ctx.getImageData(0, 0, w, h);
-              const code = jsQR(imgData.data, w, h, { inversionAttempts: 'attemptBoth' });
-              if (code?.data) {
-                const parsed = tryParseQrPayload(code.data);
-                if (parsed) {
-                  setQrData(parsed);
-                  setQrRawText(code.data);
-                  stopCamera();
-                  setTimeout(() => pinInputRef.current?.focus(), 60);
-                  return;
-                }
-              }
-            }
-          }
-          rafRef.current = requestAnimationFrame(tick);
-        };
-        rafRef.current = requestAnimationFrame(tick);
-      });
-    } catch (err) {
-      const name = err instanceof Error ? err.name : '';
-      if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
-        setCameraError(
-          "Aucune webcam/caméra détectée sur cet appareil. Fais simplement une capture d'écran (Win+Shift+S) puis clique sur « Coller » ou « Importer »."
-        );
-      } else {
-        setCameraError(
-          "Accès caméra refusé par le navigateur. Autorise la caméra ou utilise « Coller » / « Importer »."
-        );
-      }
-      stopCamera();
-    }
-  };
-
-  const handleClipboardButton = async () => {
+  const pasteFromClipboard = async () => {
     setError(null);
     setCameraError(null);
     try {
-      if (navigator.clipboard?.read) {
-        const items = await navigator.clipboard.read();
-        for (const item of items) {
-          const imgType = item.types.find((t) => t.startsWith('image/'));
-          if (imgType) {
-            const blob = await item.getType(imgType);
-            decodeQrFromFile(new File([blob], 'qr.png', { type: imgType }));
-            return;
-          }
-        }
+      for (const item of await navigator.clipboard.read()) {
+        const imageType = item.types.find((type) => type.startsWith('image/'));
+        if (imageType) return void readQrImage(await item.getType(imageType));
       }
-      if (navigator.clipboard?.readText) {
-        const text = await navigator.clipboard.readText();
-        const parsed = tryParseQrPayload(text);
-        if (parsed) {
-          setQrData(parsed);
-          setQrRawText(text);
-          setTimeout(() => pinInputRef.current?.focus(), 60);
-          return;
-        }
-      }
+      const parsed = parsePronoteQRText(await navigator.clipboard.readText());
+      if (parsed) return acceptQr(parsed);
       setError(
-        "Aucune capture QR Code dans ton presse-papiers. Fais d'abord Win + Shift + S sur le QR Code puis clique ici (ou Ctrl + V)."
+        "Aucune capture de QR Code dans ton presse-papiers. Fais d'abord Win + Shift + S sur le QR Code, puis clique ici (ou Ctrl + V)."
       );
     } catch {
-      setError('Appuie directement sur Ctrl + V pour coller ta capture d’écran.');
+      setError("Appuie directement sur Ctrl + V pour coller ta capture d'écran.");
     }
   };
 
-  const handleAuthResult = (res: AuthResult) => {
-    if (res.ok && res.profile) {
-      setChallenge(null);
-      onAuthenticated(res.profile);
-      return;
-    }
-    if (res.challenge?.required) {
-      setChallenge(res.challenge);
-      setError(null);
-      return;
-    }
-    setError(res.error || 'Connexion impossible. Vérifie tes informations.');
-  };
-
-  const handleQrSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const parsed = qrData || tryParseQrPayload(qrRawText);
-    if (!parsed) {
-      setError('Scanne, importe ou colle (Ctrl+V) d’abord ton QR Code PRONOTE.');
-      return;
-    }
-    if (!/^\d{4}$/.test(pin.trim())) {
-      setError('Entre le code PIN à 4 chiffres choisi lors de la génération du QR Code.');
-      return;
-    }
-    setSubmitting(true);
+  /** Toute connexion passe ici : une erreur imprévue ne laisse jamais le bouton bloqué. */
+  const attempt = async (login: () => Promise<AuthResult>) => {
     setError(null);
-    try {
-      const res = await window.pronoteAPI.auth.loginQR({ qr: parsed, pin: pin.trim() });
-      handleAuthResult(res);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Erreur lors de la connexion QR Code.');
-    } finally {
-      setSubmitting(false);
-    }
-  };
-
-  const handleCredsSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!selectedSchool?.url) {
-      setError("Sélectionne d'abord ton établissement.");
-      return;
-    }
-    if (!username.trim() || !password) {
-      setError('Entre ton identifiant et ton mot de passe PRONOTE.');
-      return;
-    }
     setSubmitting(true);
-    setError(null);
-    try {
-      const res = await window.pronoteAPI.auth.loginCredentials({
-        url: selectedSchool.url,
-        username: username.trim(),
-        password,
-      });
-      handleAuthResult(res);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Erreur lors de la connexion.');
-    } finally {
-      setSubmitting(false);
-    }
+    const res = await login().catch(
+      (err: unknown): AuthResult => ({ ok: false, error: describeError(err) })
+    );
+    setSubmitting(false);
+    if (res.ok && res.profile) onAuthenticated(res.profile);
+    else if (res.challenge?.required) setChallenge(res.challenge);
+    else setError(res.error || 'Connexion impossible. Vérifie tes informations.');
   };
 
-  const handleChallengeSubmit = async (e: React.FormEvent) => {
+  const submitQr = (e: React.FormEvent) => {
     e.preventDefault();
-    setSubmitting(true);
-    setError(null);
-    try {
-      const res = await window.pronoteAPI.auth.completeSecurityChallenge({
-        pin: challengePin.trim() || undefined,
-        deviceName: challengeDevice.trim() || 'Noctis Web',
-      });
-      handleAuthResult(res);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Échec de la validation 2FA.');
-    } finally {
-      setSubmitting(false);
-    }
+    if (qrData) void attempt(() => window.pronoteAPI.auth.loginQR({ qr: qrData, pin }));
   };
 
-  const resetToPicker = () => {
-    stopCamera();
+  const submitCredentials = (e: React.FormEvent) => {
+    e.preventDefault();
+    const url = selectedSchool?.url;
+    if (url) void attempt(() => window.pronoteAPI.auth.loginCredentials({ url, username, password }));
+  };
+
+  const submitChallenge = (e: React.FormEvent) => {
+    e.preventDefault();
+    void attempt(() =>
+      window.pronoteAPI.auth.completeSecurityChallenge({
+        pin: challengePin,
+        deviceName: challengeDevice,
+      })
+    );
+  };
+
+  const openStep = (next: 'qr' | 'direct') => {
+    setCameraOpen(false);
+    setCameraError(null);
+    setError(null);
+    setStep(next);
+  };
+
+  const backToSchools = () => {
+    setCameraOpen(false);
+    setCameraError(null);
     setStep('pick');
     setSelectedSchool(null);
     setError(null);
     setQrData(null);
-    setQrRawText('');
     setPin('');
     setPassword('');
   };
 
-  const isUrlInput =
-    /^https?:\/\//i.test(schoolQuery.trim()) || schoolQuery.trim().includes('index-education.net');
+  const errorBanner = error && (
+    <div
+      role="alert"
+      className="p-3 rounded-xl bg-rose-500/12 border border-rose-500/30 text-xs text-rose-200 flex items-start gap-2"
+    >
+      <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+      <span>{error}</span>
+    </div>
+  );
+
+  const rememberToggle = (
+    <label className="flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-xl bg-white/[0.03] border border-white/[0.07] cursor-pointer select-none">
+      <div className="min-w-0">
+        <div className="text-xs font-semibold text-zinc-100">Rester connecté sur cet appareil</div>
+        <div className="text-[10.5px] text-zinc-400">
+          Tu ne te connectes qu'une seule fois (décoche sur un PC partagé).
+        </div>
+      </div>
+      <input
+        type="checkbox"
+        checked={rememberMe}
+        onChange={(e) => {
+          setRememberMe(e.target.checked);
+          setWebRememberMe(e.target.checked);
+        }}
+        className="w-4 h-4 accent-[rgb(var(--accent-rgb))] rounded shrink-0"
+      />
+    </label>
+  );
 
   return (
     <div className="flex-1 min-h-0 overflow-y-auto obsidian-glow bg-[#060608] flex flex-col">
@@ -468,20 +327,18 @@ export const WebLoginView: React.FC<WebLoginViewProps> = ({ onAuthenticated }) =
         {/* Main Card */}
         <div
           onDragOver={(e) => {
-            if (step === 'ent-qr' || step === 'quick-qr') {
+            if (step === 'qr') {
               e.preventDefault();
               setDragOver(true);
             }
           }}
           onDragLeave={() => setDragOver(false)}
           onDrop={(e) => {
-            if (step === 'ent-qr' || step === 'quick-qr') {
+            if (step === 'qr') {
               e.preventDefault();
               setDragOver(false);
-              const file = e.dataTransfer.files?.[0];
-              if (file && file.type.startsWith('image/')) {
-                decodeQrFromFile(file);
-              }
+              const file = e.dataTransfer.files[0];
+              if (file) void readQrImage(file);
             }
           }}
           className={`rounded-3xl bg-[#0D0D14] border p-5 sm:p-6 shadow-2xl space-y-5 transition-colors ${
@@ -490,7 +347,7 @@ export const WebLoginView: React.FC<WebLoginViewProps> = ({ onAuthenticated }) =
         >
           {challenge ? (
             /* ===== 2FA CHALLENGE ===== */
-            <form onSubmit={handleChallengeSubmit} className="space-y-4">
+            <form onSubmit={submitChallenge} className="space-y-4">
               <div className="flex items-center gap-2.5 text-sm font-bold text-white">
                 <ShieldCheck className="w-5 h-5 text-accent" />
                 <span>Validation de sécurité PRONOTE</span>
@@ -527,17 +384,12 @@ export const WebLoginView: React.FC<WebLoginViewProps> = ({ onAuthenticated }) =
                     maxLength={30}
                     value={challengeDevice}
                     onChange={(e) => setChallengeDevice(e.target.value)}
-                    className="w-full px-3.5 py-2.5 rounded-xl bg-[#08080D] border border-white/[0.1] text-sm text-white focus:outline-none focus:border-accent"
+                    className={FIELD_CLASS}
                   />
                 </div>
               )}
 
-              {error && (
-                <div className="p-3 rounded-xl bg-rose-500/12 border border-rose-500/30 text-xs text-rose-200 flex items-start gap-2">
-                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-                  <span>{error}</span>
-                </div>
-              )}
+              {errorBanner}
 
               <div className="flex gap-2">
                 <button
@@ -563,7 +415,7 @@ export const WebLoginView: React.FC<WebLoginViewProps> = ({ onAuthenticated }) =
           ) : step === 'pick' ? (
             /* ===== STEP 1: CHOOSE YOUR SCHOOL ===== */
             <div className="space-y-4">
-              <form onSubmit={handleDirectUrlSubmit} className="space-y-2.5">
+              <form onSubmit={submitSchool} className="space-y-2.5">
                 <label className="block text-xs font-semibold text-zinc-200">
                   1. Recherche ton collège ou lycée (nom, ville, code postal ou URL PRONOTE)
                 </label>
@@ -572,6 +424,7 @@ export const WebLoginView: React.FC<WebLoginViewProps> = ({ onAuthenticated }) =
                   <input
                     type="text"
                     autoFocus
+                    disabled={inspectingSchool}
                     spellCheck={false}
                     autoCorrect="off"
                     autoCapitalize="off"
@@ -588,10 +441,8 @@ export const WebLoginView: React.FC<WebLoginViewProps> = ({ onAuthenticated }) =
                   ) : schoolQuery.length > 0 ? (
                     <button
                       type="button"
-                      onClick={() => {
-                        setSchoolQuery('');
-                        setSchoolResults([]);
-                      }}
+                      onClick={() => setSchoolQuery('')}
+                      aria-label="Effacer"
                       className="text-zinc-500 hover:text-zinc-200 absolute right-3.5 top-1/2 -translate-y-1/2"
                     >
                       <X className="w-4 h-4" />
@@ -606,7 +457,7 @@ export const WebLoginView: React.FC<WebLoginViewProps> = ({ onAuthenticated }) =
                   </div>
                 )}
 
-                {isUrlInput && !inspectingSchool && (
+                {typedUrl && !inspectingSchool && (
                   <button
                     type="submit"
                     className="w-full py-2.5 rounded-xl bg-accent text-black text-xs font-bold hover:opacity-90"
@@ -621,7 +472,7 @@ export const WebLoginView: React.FC<WebLoginViewProps> = ({ onAuthenticated }) =
                       <button
                         key={s.url}
                         type="button"
-                        onClick={() => handleSelectSchool(s.name, s.url)}
+                        onClick={() => selectSchool(s.name, s.url)}
                         className="w-full px-3.5 py-2.5 text-left hover:bg-accent/10 flex items-center justify-between gap-2.5 transition-colors"
                       >
                         <div className="min-w-0">
@@ -637,7 +488,7 @@ export const WebLoginView: React.FC<WebLoginViewProps> = ({ onAuthenticated }) =
                 )}
 
                 {schoolQuery.trim().length >= 2 &&
-                  !isUrlInput &&
+                  !typedUrl &&
                   !searchingSchools &&
                   !inspectingSchool &&
                   schoolResults.length === 0 && (
@@ -648,6 +499,18 @@ export const WebLoginView: React.FC<WebLoginViewProps> = ({ onAuthenticated }) =
                   )}
               </form>
 
+              {errorBanner}
+              {/* Coupure réseau au démarrage : la connexion enregistrée reste valable */}
+              {error && hasSavedWebSession() && (
+                <button
+                  type="button"
+                  onClick={() => window.location.reload()}
+                  className="w-full py-2.5 rounded-xl bg-accent/15 hover:bg-accent/25 border border-accent/30 text-xs font-semibold text-accent"
+                >
+                  Réessayer avec ma session enregistrée
+                </button>
+              )}
+
               <div className="relative flex items-center py-1">
                 <div className="flex-1 border-t border-white/[0.07]" />
                 <span className="px-3 text-[11px] text-zinc-500">ou</span>
@@ -656,24 +519,34 @@ export const WebLoginView: React.FC<WebLoginViewProps> = ({ onAuthenticated }) =
 
               <button
                 type="button"
-                onClick={() => {
-                  setError(null);
-                  setStep('quick-qr');
-                }}
+                onClick={() => openStep('qr')}
                 className="w-full py-2.5 px-4 rounded-xl bg-white/[0.05] hover:bg-white/[0.09] border border-white/[0.09] text-xs font-semibold text-zinc-200 flex items-center justify-center gap-2 transition-colors"
               >
                 <QrCode className="w-4 h-4 text-accent" />
                 <span>J'ai déjà mon QR Code PRONOTE</span>
               </button>
+              <button
+                type="button"
+                disabled={submitting}
+                onClick={() => attempt(() => window.pronoteAPI.auth.loginDemo())}
+                className="w-full text-[11.5px] text-zinc-400 hover:text-white flex items-center justify-center gap-1.5 disabled:opacity-50"
+              >
+                {submitting ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Sparkles className="w-3.5 h-3.5 text-amber-400" />
+                )}
+                <span>Essayer avec le compte de démonstration PRONOTE</span>
+              </button>
             </div>
-          ) : step === 'ent-qr' || step === 'quick-qr' ? (
+          ) : step === 'qr' ? (
             /* ===== STEP 2A: ENT DETECTED -> OPEN ENT + INSTANT QR PASTE/UPLOAD/SCAN ===== */
-            <form onSubmit={handleQrSubmit} className="space-y-4">
+            <form onSubmit={submitQr} className="space-y-4">
               {/* Top School Header + Back */}
               <div className="flex items-center justify-between gap-2 pb-3 border-b border-white/[0.07]">
                 <button
                   type="button"
-                  onClick={resetToPicker}
+                  onClick={backToSchools}
                   className="inline-flex items-center gap-1.5 text-xs text-zinc-400 hover:text-white transition-colors"
                 >
                   <ArrowLeft className="w-3.5 h-3.5" />
@@ -701,9 +574,11 @@ export const WebLoginView: React.FC<WebLoginViewProps> = ({ onAuthenticated }) =
                     <span className="text-xs font-bold text-white">
                       Étape 1 · Ouvre ton ENT ({selectedSchool.casHost || 'PRONOTE'})
                     </span>
-                    <span className="px-2 py-0.5 rounded-full bg-accent/20 text-accent text-[10px] font-bold">
-                      ENT détecté
-                    </span>
+                    {selectedSchool.casHost && (
+                      <span className="px-2 py-0.5 rounded-full bg-accent/20 text-accent text-[10px] font-bold">
+                        ENT détecté
+                      </span>
+                    )}
                   </div>
                   <p className="text-[11.5px] text-zinc-300 leading-relaxed">
                     Connecte-toi sur ton ENT, clique sur l'icône{' '}
@@ -711,7 +586,7 @@ export const WebLoginView: React.FC<WebLoginViewProps> = ({ onAuthenticated }) =
                     chiffres (ex. <code className="px-1 py-0.5 rounded bg-black/40">0000</code>).
                   </p>
                   <a
-                    href={selectedSchool.eleveUrl}
+                    href={`${selectedSchool.url}/eleve.html`}
                     target="_blank"
                     rel="noreferrer"
                     className="w-full py-2.5 px-4 rounded-xl bg-accent text-black text-xs font-bold flex items-center justify-center gap-2 shadow-glow hover:opacity-90 transition-opacity"
@@ -739,7 +614,7 @@ export const WebLoginView: React.FC<WebLoginViewProps> = ({ onAuthenticated }) =
                     <div className="grid grid-cols-3 gap-2">
                       <button
                         type="button"
-                        onClick={handleClipboardButton}
+                        onClick={pasteFromClipboard}
                         className="py-2.5 px-2.5 rounded-xl bg-accent/15 hover:bg-accent/25 border border-accent/35 text-xs font-semibold text-white flex flex-col sm:flex-row items-center justify-center gap-1.5 transition-colors"
                       >
                         <ClipboardPaste className="w-4 h-4 text-accent shrink-0" />
@@ -754,14 +629,18 @@ export const WebLoginView: React.FC<WebLoginViewProps> = ({ onAuthenticated }) =
                           className="hidden"
                           onChange={(e) => {
                             const file = e.target.files?.[0];
-                            if (file) decodeQrFromFile(file);
+                            if (file) void readQrImage(file);
                             e.target.value = '';
                           }}
                         />
                       </label>
                       <button
                         type="button"
-                        onClick={cameraOpen ? stopCamera : startCamera}
+                        onClick={() => {
+                          setError(null);
+                          setCameraError(null);
+                          setCameraOpen((open) => !open);
+                        }}
                         className="py-2.5 px-2.5 rounded-xl bg-white/[0.06] hover:bg-white/[0.1] border border-white/[0.1] text-xs font-semibold text-white flex flex-col sm:flex-row items-center justify-center gap-1.5 transition-colors"
                       >
                         <Camera className="w-4 h-4 text-accent shrink-0" />
@@ -800,7 +679,8 @@ export const WebLoginView: React.FC<WebLoginViewProps> = ({ onAuthenticated }) =
                         </div>
                         <button
                           type="button"
-                          onClick={stopCamera}
+                          onClick={() => setCameraOpen(false)}
+                          aria-label="Fermer la caméra"
                           className="absolute top-2.5 right-2.5 p-1.5 rounded-lg bg-black/70 text-white"
                         >
                           <X className="w-4 h-4" />
@@ -819,11 +699,7 @@ export const WebLoginView: React.FC<WebLoginViewProps> = ({ onAuthenticated }) =
                       {selectedSchool && (
                         <button
                           type="button"
-                          onClick={() => {
-                            stopCamera();
-                            setError(null);
-                            setStep('direct');
-                          }}
+                          onClick={() => openStep('direct')}
                           className="text-[11px] text-zinc-500 hover:text-zinc-300 underline underline-offset-2"
                         >
                           Essayer par identifiants directs
@@ -834,11 +710,9 @@ export const WebLoginView: React.FC<WebLoginViewProps> = ({ onAuthenticated }) =
                     {showManualJson && (
                       <textarea
                         rows={3}
-                        value={qrRawText}
                         onChange={(e) => {
-                          setQrRawText(e.target.value);
-                          const parsed = tryParseQrPayload(e.target.value);
-                          if (parsed) setQrData(parsed);
+                          const parsed = parsePronoteQRText(e.target.value);
+                          if (parsed) acceptQr(parsed);
                         }}
                         placeholder='{"jeton":"...","login":"...","url":"https://..."}'
                         className="w-full p-3 rounded-xl bg-[#08080D] border border-white/[0.1] text-xs font-mono text-zinc-200 focus:outline-none focus:border-accent"
@@ -860,10 +734,7 @@ export const WebLoginView: React.FC<WebLoginViewProps> = ({ onAuthenticated }) =
                     </div>
                     <button
                       type="button"
-                      onClick={() => {
-                        setQrData(null);
-                        setQrRawText('');
-                      }}
+                      onClick={() => setQrData(null)}
                       className="px-2.5 py-1 rounded-lg bg-white/[0.06] text-[11px] text-zinc-300 hover:text-white shrink-0"
                     >
                       Changer
@@ -889,33 +760,9 @@ export const WebLoginView: React.FC<WebLoginViewProps> = ({ onAuthenticated }) =
                 />
               </div>
 
-              {/* Remember me toggle (only scan QR Code ONCE on this device!) */}
-              <label className="flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-xl bg-white/[0.03] border border-white/[0.07] cursor-pointer select-none">
-                <div className="min-w-0">
-                  <div className="text-xs font-semibold text-zinc-100">
-                    Rester connecté sur cet appareil
-                  </div>
-                  <div className="text-[10.5px] text-zinc-400">
-                    Tu ne fais le QR Code qu'une seule fois (décoche sur un PC partagé).
-                  </div>
-                </div>
-                <input
-                  type="checkbox"
-                  checked={rememberMe}
-                  onChange={(e) => {
-                    setRememberMe(e.target.checked);
-                    setWebRememberMe(e.target.checked);
-                  }}
-                  className="w-4 h-4 accent-[rgb(var(--accent-rgb))] rounded shrink-0"
-                />
-              </label>
+              {rememberToggle}
 
-              {error && (
-                <div className="p-3 rounded-xl bg-rose-500/12 border border-rose-500/30 text-xs text-rose-200 flex items-start gap-2">
-                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-                  <span>{error}</span>
-                </div>
-              )}
+              {errorBanner}
 
               <button
                 type="submit"
@@ -934,11 +781,11 @@ export const WebLoginView: React.FC<WebLoginViewProps> = ({ onAuthenticated }) =
             </form>
           ) : (
             /* ===== STEP 2B: NON-ENT SCHOOL -> DIRECT CREDENTIALS ===== */
-            <form onSubmit={handleCredsSubmit} className="space-y-4">
+            <form onSubmit={submitCredentials} className="space-y-4">
               <div className="flex items-center justify-between gap-2 pb-3 border-b border-white/[0.07]">
                 <button
                   type="button"
-                  onClick={resetToPicker}
+                  onClick={backToSchools}
                   className="inline-flex items-center gap-1.5 text-xs text-zinc-400 hover:text-white transition-colors"
                 >
                   <ArrowLeft className="w-3.5 h-3.5" />
@@ -959,12 +806,15 @@ export const WebLoginView: React.FC<WebLoginViewProps> = ({ onAuthenticated }) =
                   </label>
                   <input
                     type="text"
+                    required
                     autoFocus
                     autoComplete="username"
+                    autoCapitalize="none"
+                    spellCheck={false}
                     value={username}
                     onChange={(e) => setUsername(e.target.value)}
                     placeholder="Identifiant"
-                    className="w-full px-3.5 py-2.5 rounded-xl bg-[#08080D] border border-white/[0.1] text-xs text-white focus:outline-none focus:border-accent"
+                    className={FIELD_CLASS}
                   />
                 </div>
                 <div>
@@ -973,44 +823,18 @@ export const WebLoginView: React.FC<WebLoginViewProps> = ({ onAuthenticated }) =
                   </label>
                   <input
                     type="password"
+                    required
                     autoComplete="current-password"
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}
                     placeholder="••••••••"
-                    className="w-full px-3.5 py-2.5 rounded-xl bg-[#08080D] border border-white/[0.1] text-xs text-white focus:outline-none focus:border-accent"
+                    className={FIELD_CLASS}
                   />
                 </div>
               </div>
 
-              {error && (
-                <div
-                  className={`p-3.5 rounded-xl border text-xs space-y-2.5 ${
-                    error.startsWith('ENT_REQUIRED::')
-                      ? 'bg-amber-500/12 border-amber-400/35 text-amber-100'
-                      : 'bg-rose-500/12 border-rose-500/30 text-rose-200'
-                  }`}
-                >
-                  <div className="flex items-start gap-2">
-                    <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-                    <span className="leading-relaxed">
-                      {error.replace(/^ENT_REQUIRED::/, '')}
-                    </span>
-                  </div>
-                  {error.startsWith('ENT_REQUIRED::') && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setStep('ent-qr');
-                        setError(null);
-                      }}
-                      className="w-full py-2 px-3 rounded-lg bg-accent text-black font-bold text-xs flex items-center justify-center gap-1.5 hover:opacity-90"
-                    >
-                      <QrCode className="w-3.5 h-3.5" />
-                      Passer sur la connexion QR Code (ENT)
-                    </button>
-                  )}
-                </div>
-              )}
+              {rememberToggle}
+              {errorBanner}
 
               <button
                 type="submit"
@@ -1030,10 +854,7 @@ export const WebLoginView: React.FC<WebLoginViewProps> = ({ onAuthenticated }) =
               <div className="text-center">
                 <button
                   type="button"
-                  onClick={() => {
-                    setError(null);
-                    setStep('ent-qr');
-                  }}
+                  onClick={() => openStep('qr')}
                   className="text-[11px] text-zinc-500 hover:text-zinc-300 underline underline-offset-2"
                 >
                   Ou me connecter par QR Code PRONOTE

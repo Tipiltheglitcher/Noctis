@@ -2,6 +2,7 @@ import React from 'react';
 import { Download, Sparkles, X } from 'lucide-react';
 import type { MobileUpdateInfo } from '@/types';
 import { openExternalUrl } from '@/services/updater';
+import { useBackHandler } from '@/utils/backButton';
 
 interface MobileUpdateSheetProps {
   update: MobileUpdateInfo;
@@ -9,13 +10,14 @@ interface MobileUpdateSheetProps {
 }
 
 export const MobileUpdateSheet: React.FC<MobileUpdateSheetProps> = ({ update, onDismiss }) => {
+  useBackHandler(true, onDismiss);
   const sizeMb =
     update.apkSize && update.apkSize > 0
       ? `${(update.apkSize / (1024 * 1024)).toFixed(1)} Mo`
       : null;
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-end sm:items-center justify-center p-4">
+    <div className="fixed inset-0 z-[80] bg-black/75 backdrop-blur-sm flex items-end sm:items-center justify-center p-4">
       <div className="w-full max-w-md rounded-2xl bg-[#101018] border border-accent/35 overflow-hidden shadow-2xl">
         <div className="h-1 bg-gradient-to-r from-accent via-accent/60 to-transparent" />
         <div className="p-5 space-y-4">
@@ -56,7 +58,7 @@ export const MobileUpdateSheet: React.FC<MobileUpdateSheetProps> = ({ update, on
               className="flex-[1.5] py-2.5 rounded-xl bg-accent text-black text-xs font-bold flex items-center justify-center gap-1.5 shadow-glow"
             >
               <Download className="w-4 h-4" />
-              Télécharger l'APK
+              {update.apkUrl ? "Télécharger l'APK" : 'Voir la version'}
             </button>
           </div>
         </div>

@@ -1,4 +1,7 @@
 import DOMPurify from 'dompurify';
+import { isSameDay, toDateKey } from '@shared/dates';
+
+export { isSameDay, toDateKey };
 
 export function formatTime(iso: string): string {
   const d = new Date(iso);
@@ -39,24 +42,8 @@ export function formatDateRelative(iso: string): string {
   return formatDateFull(iso);
 }
 
-export function isSameDay(a: Date, b: Date): boolean {
-  return (
-    a.getFullYear() === b.getFullYear() &&
-    a.getMonth() === b.getMonth() &&
-    a.getDate() === b.getDate()
-  );
-}
-
-export function toDateKey(date: Date | string): string {
-  const d = typeof date === 'string' ? new Date(date) : date;
-  const y = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, '0');
-  const day = String(d.getDate()).padStart(2, '0');
-  return `${y}-${m}-${day}`;
-}
-
-export function formatGradeNumber(val?: number): string {
-  if (val === undefined || Number.isNaN(val)) return '—';
+export function formatGradeNumber(val?: number | null): string {
+  if (val === undefined || val === null || Number.isNaN(val)) return '—';
   return val.toFixed(2).replace(/\.00$/, '').replace('.', ',');
 }
 
@@ -65,6 +52,17 @@ export function formatDurationMinutes(minutes: number): string {
   const h = Math.floor(minutes / 60);
   const m = minutes % 60;
   return m > 0 ? `${h}h${String(m).padStart(2, '0')}` : `${h}h`;
+}
+
+/** « Salle 204 », mais « Labo 2 » ou « Salle de musique » tels quels. */
+export function formatRooms(rooms: string[]): string {
+  const label = rooms.join(', ');
+  return /^[a-z]{0,2}[\s.-]?\d/i.test(label) ? `Salle ${label}` : label;
+}
+
+/** « 12,5 » : nombre saisi ou coefficient, à la française. */
+export function formatDecimal(val: number): string {
+  return String(val).replace('.', ',');
 }
 
 export function getGradeColorClass(pointsOn20: number): string {
@@ -96,40 +94,58 @@ export function normalizeHexColor(hex?: string, fallback = '#8B74FF'): string {
     .padStart(2, '0')}`;
 }
 
+const ALLOWED_TAGS = [
+  'p', 'br', 'strong', 'b', 'em', 'i', 'u', 's', 'sub', 'sup', 'ul', 'ol', 'li', 'a', 'span', 'div',
+  'h1', 'h2', 'h3', 'h4', 'blockquote', 'hr', 'table', 'thead', 'tbody', 'tr', 'th', 'td',
+];
+
+// Les liens s'ouvrent toujours à l'extérieur ; ceux qui ne mènent nulle part redeviennent du texte
+DOMPurify.addHook('afterSanitizeAttributes', (node) => {
+  if (node.nodeName !== 'A') return;
+  const href = (node.getAttribute('href') ?? '').trim();
+  const url = /^www\./i.test(href) ? `https://${href}` : href;
+  if (/^(https?|mailto|tel):/i.test(url)) node.setAttribute('href', url);
+  else node.removeAttribute('href');
+  node.setAttribute('target', '_blank');
+  node.setAttribute('rel', 'noopener noreferrer');
+});
+
+/** Mémorise les derniers résultats : les listes se redessinent souvent avec le même contenu. */
+function memoize(compute: (input: string) => string, limit = 500): (input: string) => string {
+  const cache = new Map<string, string>();
+  return (input) => {
+    const known = cache.get(input);
+    if (known !== undefined) return known;
+    const result = compute(input);
+    if (cache.size >= limit) cache.delete(cache.keys().next().value!);
+    cache.set(input, result);
+    return result;
+  };
+}
+
+const sanitize = memoize((html) =>
+  DOMPurify.sanitize(html, { ALLOWED_TAGS, ALLOWED_ATTR: ['href', 'target', 'rel', 'colspan', 'rowspan'] })
+);
+
 export function sanitizeHtml(html: string): string {
-  return DOMPurify.sanitize(html || '', {
-    ALLOWED_TAGS: [
-      'p',
-      'br',
-      'strong',
-      'b',
-      'em',
-      'i',
-      'u',
-      's',
-      'ul',
-      'ol',
-      'li',
-      'a',
-      'span',
-      'div',
-      'h1',
-      'h2',
-      'h3',
-      'h4',
-      'blockquote',
-      'hr',
-    ],
-    ALLOWED_ATTR: ['href', 'target', 'rel'],
-  });
+  return html ? sanitize(html) : '';
+}
+
+const toText = memoize((html) => {
+  const tmp = document.createElement('div');
+  // Un espace entre les blocs, sinon « <p>Lire</p><p>Écrire</p> » devient « LireÉcrire »
+  tmp.innerHTML = sanitizeHtml(html).replace(/<(br|\/p|\/div|\/li|\/h\d|\/t[dhr])\b/gi, ' <$1');
+  return (tmp.textContent ?? '').replace(/\s+/g, ' ').trim();
+});
+
+/** Texte brut d'un contenu HTML (aperçus, recherche). */
+export function htmlToText(html: string): string {
+  return html ? toText(html) : '';
 }
 
 export function stripHtmlToPreview(html: string, maxLen = 140): string {
-  const tmp = document.createElement('div');
-  tmp.innerHTML = sanitizeHtml(html);
-  const text = (tmp.textContent || tmp.innerText || '').replace(/\s+/g, ' ').trim();
-  if (text.length <= maxLen) return text;
-  return `${text.slice(0, maxLen).trim()}…`;
+  const text = htmlToText(html);
+  return text.length <= maxLen ? text : `${text.slice(0, maxLen).trim()}…`;
 }
 
 export function getGreeting(): string {

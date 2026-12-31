@@ -2,6 +2,7 @@ import { BrowserWindow, ipcMain } from 'electron';
 import crypto from 'node:crypto';
 import path from 'node:path';
 import { cleanURL } from '@blockshub/pawnote-lts';
+import { netFetch } from './net';
 
 export interface EntLoginResult {
   url: string;
@@ -21,23 +22,31 @@ const MOBILE_UA =
 const DESKTOP_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
 
+const INFO_TIMEOUT_MS = 10_000;
 const INFO_MOBILE_QUERY = '/InfoMobileApp.json?id=0D264427-EEFC-4810-A9E9-346942A862A4';
 const LYCEE_CONNECTE_EDUCONNECT_URL =
   'https://educonnect.education.gouv.fr/idp/profile/SAML2/Unsolicited/SSO?providerId=https%3A%2F%2Fmon.lyceeconnecte.fr%2Fauth%2Fsaml%2Fmetadata%2Fidp.xml';
 const LYCEE_CONNECTE_LOGIN_URL = 'https://mon.lyceeconnecte.fr/auth/login#/';
 
+/** L'élève a fermé la fenêtre lui-même : ce n'est pas une erreur à afficher. */
+export class EntLoginCanceledError extends Error {
+  public constructor() {
+    super('Connexion ENT annulée.');
+    this.name = 'EntLoginCanceledError';
+  }
+}
+
 let activeEntWindow: BrowserWindow | null = null;
 let activeReject: ((err: Error) => void) | null = null;
 
 export function cancelEntLoginWindow(): void {
-  if (activeEntWindow && !activeEntWindow.isDestroyed()) {
-    activeEntWindow.close();
-  }
+  const win = activeEntWindow;
+  const reject = activeReject;
   activeEntWindow = null;
-  if (activeReject) {
-    activeReject(new Error('Connexion ENT annulée.'));
-    activeReject = null;
-  }
+  activeReject = null;
+  // destroy() et non close() : une page ENT avec `beforeunload` empêcherait la fermeture
+  if (win && !win.isDestroyed()) win.destroy();
+  reject?.(new EntLoginCanceledError());
 }
 
 /**
@@ -117,8 +126,9 @@ interface InfoMobileResponse {
 
 async function fetchInfoMobile(baseUrl: string): Promise<InfoMobileResponse | null> {
   try {
-    const res = await fetch(`${baseUrl}${INFO_MOBILE_QUERY}`, {
+    const res = await netFetch(`${baseUrl}${INFO_MOBILE_QUERY}`, {
       headers: { 'User-Agent': MOBILE_UA },
+      signal: AbortSignal.timeout(INFO_TIMEOUT_MS),
     });
     if (!res.ok) return null;
     return (await res.json()) as InfoMobileResponse;
@@ -231,13 +241,11 @@ export function startEntLoginFlow(
       ipcMain.removeListener('ent-login:discovered-url', handleDiscoveredUrl);
       ipcMain.removeListener('ent-login:discovered-uais', handleDiscoveredUais);
       ipcMain.removeListener('ent-login:status-internal', handleStatusInternal);
-      activeReject = null;
       if (activeEntWindow === entWin) {
         activeEntWindow = null;
+        activeReject = null;
       }
-      if (!entWin.isDestroyed()) {
-        entWin.close();
-      }
+      if (!entWin.isDestroyed()) entWin.destroy();
     };
 
     const launchMobilePronoteHandshake = async (targetBaseUrl: string) => {
@@ -263,7 +271,10 @@ export function startEntLoginFlow(
           await entWin.loadURL(`${cleaned}/mobile.eleve.html?fd=1`, { userAgent: MOBILE_UA });
         }
       } catch (err) {
-        console.error('[ent-login] Failed to load mobile Pronote:', err);
+        // ERR_ABORTED est normal ici : l'ENT enchaîne les redirections
+        if (!settled && !/ERR_ABORTED/.test(String(err))) {
+          onStatus('Impossible de joindre PRONOTE. Vérifie ta connexion puis réessaie.');
+        }
       } finally {
         launchingMobile = false;
       }
@@ -338,9 +349,11 @@ export function startEntLoginFlow(
         ipcMain.removeListener('ent-login:discovered-url', handleDiscoveredUrl);
         ipcMain.removeListener('ent-login:discovered-uais', handleDiscoveredUais);
         ipcMain.removeListener('ent-login:status-internal', handleStatusInternal);
-        activeReject = null;
-        if (activeEntWindow === entWin) activeEntWindow = null;
-        reject(new Error('Fenêtre de connexion fermée avant la fin.'));
+        if (activeEntWindow === entWin) {
+          activeEntWindow = null;
+          activeReject = null;
+        }
+        reject(new EntLoginCanceledError());
       }
     });
 
@@ -376,7 +389,8 @@ export function startEntLoginFlow(
           return { action: 'deny' };
         }
       }
-      entWin.loadURL(url).catch(() => {});
+      // Certains ENT ouvrent une page vide puis la redirigent : ne pas perdre la page en cours
+      if (/^https?:/i.test(url)) entWin.loadURL(url).catch(() => {});
       return { action: 'deny' };
     });
 
@@ -426,7 +440,7 @@ export function startEntLoginFlow(
           if (bar) bar.textContent = text;
         }
 
-        showHelperBanner('Noctis — Connecté à Lycée Connecté ! Détection automatique de votre PRONOTE…');
+        showHelperBanner('Noctis — Connecté à Lycée Connecté ! Détection automatique de ton PRONOTE…');
 
         function findPronoteInString(str) {
           if (!str || typeof str !== 'string') return null;
@@ -512,7 +526,7 @@ export function startEntLoginFlow(
 
           // 4) Fallback instructions if user needs to click their Pronote tile manually
           setTimeout(function () {
-            showHelperBanner('Noctis — Cliquez sur votre icône PRONOTE dans Lycée Connecté pour terminer la connexion.');
+            showHelperBanner('Noctis — Clique sur ton icône PRONOTE dans Lycée Connecté pour terminer la connexion.');
           }, 2500);
         }
 
@@ -608,10 +622,10 @@ export function startEntLoginFlow(
 
     // Launch initial URL based on selected mode
     if (options.mode === 'url' && pronoteBaseUrl) {
-      onStatus('Ouverture du portail de votre établissement…');
+      onStatus('Ouverture du portail de ton établissement…');
       launchMobilePronoteHandshake(pronoteBaseUrl);
     } else if (options.mode === 'lyceeconnecte-direct') {
-      onStatus('Connectez-vous avec vos identifiants Lycée Connecté…');
+      onStatus('Connecte-toi avec tes identifiants Lycée Connecté…');
       entWin.webContents.setUserAgent(DESKTOP_UA);
       entWin.loadURL(LYCEE_CONNECTE_LOGIN_URL, { userAgent: DESKTOP_UA }).catch((err) => {
         if (!settled) {
@@ -622,7 +636,7 @@ export function startEntLoginFlow(
       });
     } else {
       // Default 1-click Lycée Connecté -> go straight to ÉduConnect SAML SSO (skips regional marketing page!)
-      onStatus('Connectez-vous avec ÉduConnect (Lycée Connecté)…');
+      onStatus('Connecte-toi avec ÉduConnect (Lycée Connecté)…');
       entWin.webContents.setUserAgent(DESKTOP_UA);
       entWin.loadURL(LYCEE_CONNECTE_EDUCONNECT_URL, { userAgent: DESKTOP_UA }).catch((err) => {
         if (!settled) {

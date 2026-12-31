@@ -1,32 +1,25 @@
-import { app, shell } from 'electron';
+import { app } from 'electron';
 import { spawn } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { markdownToText } from '../shared/text';
 import type { UpdateInfoDTO, UpdateProgressDTO } from '../shared/types';
+import { isNewerVersion } from '../shared/version';
+import { netFetch } from './net';
 
-export const GITHUB_OWNER = 'Tipiltheglitcher';
-export const GITHUB_REPO = 'Noctis';
-const LATEST_RELEASE_API = `https://api.github.com/repos/${GITHUB_OWNER}/${GITHUB_REPO}/releases/latest`;
-const RELEASES_PAGE_URL = `https://github.com/${GITHUB_OWNER}/${GITHUB_REPO}/releases`;
-
-function parseVersion(raw: string): [number, number, number] {
-  const cleaned = raw.trim().replace(/^v/i, '').split('-')[0];
-  const parts = cleaned.split('.').map((n) => parseInt(n, 10) || 0);
-  return [parts[0] || 0, parts[1] || 0, parts[2] || 0];
-}
-
-export function isNewerVersion(latest: string, current: string): boolean {
-  const [lMaj, lMin, lPat] = parseVersion(latest);
-  const [cMaj, cMin, cPat] = parseVersion(current);
-  if (lMaj !== cMaj) return lMaj > cMaj;
-  if (lMin !== cMin) return lMin > cMin;
-  return lPat > cPat;
-}
+const REPOSITORY = 'Tipiltheglitcher/Noctis';
+const LATEST_RELEASE_API = `https://api.github.com/repos/${REPOSITORY}/releases/latest`;
+const RELEASES_PAGE_URL = `https://github.com/${REPOSITORY}/releases`;
+const TRUSTED_DOWNLOAD_PREFIX = `${RELEASES_PAGE_URL}/download/`;
+const DOWNLOAD_TIMEOUT_MS = 15 * 60 * 1000;
 
 interface GitHubReleaseAsset {
   name: string;
   size: number;
   browser_download_url: string;
+  /** Empreinte calculée par GitHub : `sha256:…`. */
+  digest?: string | null;
 }
 
 interface GitHubReleaseResponse {
@@ -38,136 +31,118 @@ interface GitHubReleaseResponse {
   assets?: GitHubReleaseAsset[];
 }
 
+/** Installeur trouvé par la dernière vérification : l'interface ne choisit jamais ce qui est exécuté. */
+let pendingInstaller: GitHubReleaseAsset | null = null;
+
 export async function checkForGitHubUpdate(): Promise<UpdateInfoDTO> {
   const currentVersion = app.getVersion();
+  const upToDate: UpdateInfoDTO = {
+    updateAvailable: false,
+    currentVersion,
+    latestVersion: currentVersion,
+    releaseUrl: RELEASES_PAGE_URL,
+  };
   try {
-    const res = await fetch(LATEST_RELEASE_API, {
+    const res = await netFetch(LATEST_RELEASE_API, {
       headers: {
         Accept: 'application/vnd.github+json',
         'User-Agent': `Noctis-Desktop/${currentVersion}`,
       },
     });
-
-    if (res.status === 404) {
-      return {
-        updateAvailable: false,
-        currentVersion,
-        latestVersion: currentVersion,
-        releaseUrl: RELEASES_PAGE_URL,
-      };
+    if (res.status === 404) return upToDate;
+    if (res.status === 403 || res.status === 429) {
+      return { ...upToDate, error: 'trop de vérifications depuis ce réseau, réessaie plus tard' };
     }
+    if (!res.ok) return { ...upToDate, error: `GitHub a répondu ${res.status}` };
 
-    if (!res.ok) {
-      return {
-        updateAvailable: false,
-        currentVersion,
-        latestVersion: currentVersion,
-        releaseUrl: RELEASES_PAGE_URL,
-        error: `GitHub API (${res.status})`,
-      };
-    }
-
-    const data = (await res.json()) as GitHubReleaseResponse;
-    const latestTag = data.tag_name || currentVersion;
-    const latestVersion = latestTag.replace(/^v/i, '');
-    const assets = data.assets ?? [];
-
-    const setupAsset =
-      assets.find((a) => /setup.*\.exe$/i.test(a.name)) ||
-      assets.find((a) => /\.exe$/i.test(a.name));
-
-    const updateAvailable = isNewerVersion(latestVersion, currentVersion);
+    const release = (await res.json()) as GitHubReleaseResponse;
+    const latestVersion = (release.tag_name || currentVersion).replace(/^v/i, '');
+    const installers = (release.assets ?? []).filter(
+      (a) => /\.exe$/i.test(a.name) && a.browser_download_url.startsWith(TRUSTED_DOWNLOAD_PREFIX)
+    );
+    pendingInstaller = installers.find((a) => /setup/i.test(a.name)) ?? installers[0] ?? null;
 
     return {
-      updateAvailable,
+      updateAvailable: isNewerVersion(latestVersion, currentVersion),
       currentVersion,
       latestVersion,
-      releaseName: data.name || `Noctis v${latestVersion}`,
-      releaseNotes: data.body || '',
-      publishedAt: data.published_at,
-      downloadUrl: setupAsset?.browser_download_url,
-      assetName: setupAsset?.name,
-      assetSize: setupAsset?.size,
-      releaseUrl: data.html_url || RELEASES_PAGE_URL,
+      releaseName: release.name || `Noctis v${latestVersion}`,
+      releaseNotes: markdownToText(release.body ?? ''),
+      publishedAt: release.published_at,
+      downloadUrl: pendingInstaller?.browser_download_url,
+      assetName: pendingInstaller?.name,
+      assetSize: pendingInstaller?.size,
+      releaseUrl: release.html_url || RELEASES_PAGE_URL,
     };
-  } catch (err) {
-    return {
-      updateAvailable: false,
-      currentVersion,
-      latestVersion: currentVersion,
-      releaseUrl: RELEASES_PAGE_URL,
-      error: err instanceof Error ? err.message : 'Erreur réseau',
-    };
+  } catch {
+    return { ...upToDate, error: 'connexion à GitHub impossible' };
   }
 }
 
+async function download(
+  asset: GitHubReleaseAsset,
+  target: string,
+  onProgress: (p: UpdateProgressDTO) => void
+): Promise<void> {
+  const res = await netFetch(asset.browser_download_url, {
+    headers: { 'User-Agent': `Noctis-Desktop/${app.getVersion()}` },
+    signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS),
+  });
+  if (!res.ok || !res.body) throw new Error(`Téléchargement refusé (HTTP ${res.status}).`);
+
+  const hash = crypto.createHash('sha256');
+  const file = await fs.promises.open(target, 'w');
+  let downloadedBytes = 0;
+  let lastPercent = -1;
+  try {
+    const reader = res.body.getReader();
+    for (let chunk = await reader.read(); !chunk.done; chunk = await reader.read()) {
+      hash.update(chunk.value);
+      await file.write(chunk.value);
+      downloadedBytes += chunk.value.byteLength;
+      const percent = Math.min(100, Math.round((downloadedBytes / asset.size) * 100));
+      if (percent !== lastPercent) {
+        lastPercent = percent;
+        onProgress({ percent, downloadedBytes, totalBytes: asset.size });
+      }
+    }
+  } finally {
+    await file.close();
+  }
+
+  // Un fichier tronqué ou modifié ne doit jamais être lancé
+  if (downloadedBytes !== asset.size) throw new Error('Téléchargement incomplet. Réessaie.');
+  const digest = `sha256:${hash.digest('hex')}`;
+  if (asset.digest && asset.digest.toLowerCase() !== digest) {
+    throw new Error("Le fichier téléchargé ne correspond pas à celui publié sur GitHub. Mise à jour annulée.");
+  }
+}
+
+function launchInstaller(target: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(target, [], { detached: true, stdio: 'ignore' });
+    child.once('error', reject);
+    child.once('spawn', () => {
+      child.unref();
+      resolve();
+    });
+  });
+}
+
 export async function downloadAndRunInstaller(
-  downloadUrl: string,
-  assetName: string,
   onProgress: (p: UpdateProgressDTO) => void
 ): Promise<{ ok: boolean; error?: string }> {
+  const asset = pendingInstaller;
+  if (!asset) return { ok: false, error: 'Aucune mise à jour à installer.' };
+  const target = path.join(app.getPath('temp'), path.basename(asset.name));
   try {
-    const safeName = path.basename(assetName || 'Noctis-Setup.exe');
-    if (!/\.exe$/i.test(safeName)) {
-      await shell.openExternal(downloadUrl);
-      return { ok: true };
-    }
-
-    const destPath = path.join(app.getPath('temp'), safeName);
-    const res = await fetch(downloadUrl, {
-      headers: { 'User-Agent': `Noctis-Desktop/${app.getVersion()}` },
-    });
-
-    if (!res.ok || !res.body) {
-      return { ok: false, error: `Impossible de télécharger la mise à jour (HTTP ${res.status}).` };
-    }
-
-    const totalBytes = Number(res.headers.get('content-length') || 0);
-    let downloadedBytes = 0;
-
-    const writer = fs.createWriteStream(destPath);
-    const reader = res.body.getReader();
-
-    await new Promise<void>((resolve, reject) => {
-      writer.on('error', reject);
-      (async () => {
-        try {
-          while (true) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            if (value) {
-              downloadedBytes += value.byteLength;
-              if (!writer.write(Buffer.from(value))) {
-                await new Promise<void>((r) => writer.once('drain', r));
-              }
-              const percent =
-                totalBytes > 0 ? Math.min(100, Math.round((downloadedBytes / totalBytes) * 100)) : 0;
-              onProgress({ percent, downloadedBytes, totalBytes });
-            }
-          }
-          writer.end(() => resolve());
-        } catch (e) {
-          writer.destroy();
-          reject(e);
-        }
-      })();
-    });
-
-    onProgress({ percent: 100, downloadedBytes, totalBytes: totalBytes || downloadedBytes });
-
-    // Launch the NSIS installer detached and quit Noctis so it can replace files cleanly
-    const child = spawn(destPath, [], {
-      detached: true,
-      stdio: 'ignore',
-    });
-    child.unref();
-
-    setTimeout(() => {
-      app.quit();
-    }, 600);
-
+    await download(asset, target, onProgress);
+    await launchInstaller(target);
+    // Laisser l'installeur remplacer les fichiers de Noctis
+    setTimeout(() => app.quit(), 600);
     return { ok: true };
   } catch (err) {
+    await fs.promises.rm(target, { force: true }).catch(() => {});
     return {
       ok: false,
       error: err instanceof Error ? err.message : 'Erreur lors du téléchargement.',

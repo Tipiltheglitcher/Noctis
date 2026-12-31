@@ -1,58 +1,44 @@
+import { addDays, getWeekKey, isSameDay, startOfDay } from '@shared/dates';
 import type { HolidayDTO, TimetableItemDTO } from '@shared/types';
-import { isSameDay } from './format';
+
+export { getMondayOfWeek, getWeekKey, startOfDay } from '@shared/dates';
 
 export function isWeekend(date: Date): boolean {
   const day = date.getDay();
   return day === 0 || day === 6;
 }
 
-export function startOfDay(date: Date): Date {
-  const d = new Date(date);
-  d.setHours(0, 0, 0, 0);
-  return d;
+function hasLessonOn(items: TimetableItemDTO[], day: Date): boolean {
+  return items.some((i) => isSameDay(new Date(i.startDate), day));
 }
 
-export function getMondayOfWeek(date: Date): Date {
-  const d = startOfDay(date);
-  const day = d.getDay();
-  const diff = day === 0 ? -6 : 1 - day;
-  d.setDate(d.getDate() + diff);
-  return d;
+/** Un jour affichable : du lundi au vendredi, et le samedi seulement s'il y a cours. */
+function isSchoolDay(day: Date, items: TimetableItemDTO[]): boolean {
+  return !isWeekend(day) || (day.getDay() === 6 && hasLessonOn(items, day));
 }
 
-export function getWeekKey(date: Date): string {
-  const m = getMondayOfWeek(date);
-  const y = m.getFullYear();
-  const mo = String(m.getMonth() + 1).padStart(2, '0');
-  const da = String(m.getDate()).padStart(2, '0');
-  return `${y}-${mo}-${da}`;
+/** Colonnes d'une semaine : lundi → vendredi, plus le samedi s'il y a cours. */
+export function getSchoolWeekDays(monday: Date, items: TimetableItemDTO[] = []): Date[] {
+  return Array.from({ length: 6 }, (_, i) => addDays(monday, i)).filter((d) => isSchoolDay(d, items));
 }
 
-/**
- * Advances to the next school day (Mon-Fri), skipping Saturday and Sunday.
- * Friday -> Monday, Saturday -> Monday, Sunday -> Monday.
- */
-export function getNextSchoolDay(from: Date): Date {
-  const d = startOfDay(from);
-  const day = d.getDay();
-  if (day === 5) d.setDate(d.getDate() + 3); // Fri -> Mon
-  else if (day === 6) d.setDate(d.getDate() + 2); // Sat -> Mon
-  else d.setDate(d.getDate() + 1); // Sun-Thu -> next day
-  return d;
+/** Jour de cours suivant (vendredi → lundi, ou samedi s'il y a cours). */
+export function getNextSchoolDay(from: Date, items: TimetableItemDTO[] = []): Date {
+  let day = addDays(startOfDay(from), 1);
+  while (!isSchoolDay(day, items)) day = addDays(day, 1);
+  return day;
 }
 
-/**
- * Moves to the previous school day (Mon-Fri), skipping Sunday and Saturday.
- * Monday -> Friday, Sunday -> Friday, Saturday -> Friday.
- */
-export function getPrevSchoolDay(from: Date): Date {
-  const d = startOfDay(from);
-  const day = d.getDay();
-  if (day === 1) d.setDate(d.getDate() - 3); // Mon -> Fri
-  else if (day === 0) d.setDate(d.getDate() - 2); // Sun -> Fri
-  else if (day === 6) d.setDate(d.getDate() - 1); // Sat -> Fri
-  else d.setDate(d.getDate() - 1);
-  return d;
+/** Jour de cours précédent (lundi → vendredi). */
+export function getPrevSchoolDay(from: Date, items: TimetableItemDTO[] = []): Date {
+  let day = addDays(startOfDay(from), -1);
+  while (!isSchoolDay(day, items)) day = addDays(day, -1);
+  return day;
+}
+
+/** Le jour lui-même s'il y a (ou peut y avoir) cours, sinon le suivant. */
+export function toSchoolDay(date: Date, items: TimetableItemDTO[] = []): Date {
+  return isSchoolDay(date, items) ? date : getNextSchoolDay(date, items);
 }
 
 /**
@@ -71,23 +57,13 @@ export interface AutoAdvanceResult {
 }
 
 /**
- * If today is a weekend, or if all of today's classes are already finished
- * (e.g. last class ends at 15h30 and it is >= 15h30), auto-advance to the next school day
- * (jumping Friday -> Monday).
+ * Journée terminée, week-end ou jour sans cours : passer au prochain jour de cours.
+ * `weekItems` doit couvrir la semaine en cours (pas celle que l'élève est en train de consulter).
  */
 export function evaluateDayAutoAdvance(
   weekItems: TimetableItemDTO[],
   now = new Date()
 ): AutoAdvanceResult {
-  if (isWeekend(now)) {
-    const monday = getNextSchoolDay(now);
-    return {
-      shouldAdvance: true,
-      targetDate: monday,
-      label: 'Week-end · Affichage de lundi',
-    };
-  }
-
   const todayActive = weekItems.filter(
     (item) => !item.canceled && isSameDay(new Date(item.startDate), now)
   );
@@ -95,7 +71,7 @@ export function evaluateDayAutoAdvance(
   if (todayActive.length > 0) {
     const lastEndMs = Math.max(...todayActive.map((c) => new Date(c.endDate).getTime()));
     if (now.getTime() >= lastEndMs) {
-      const nextDay = getNextSchoolDay(now);
+      const nextDay = getNextSchoolDay(now, weekItems);
       const dayName = nextDay.toLocaleDateString('fr-FR', { weekday: 'long' });
       return {
         shouldAdvance: true,
@@ -103,8 +79,14 @@ export function evaluateDayAutoAdvance(
         label: `Journée terminée · Affichage de ${dayName}`,
       };
     }
+  } else if (isWeekend(now)) {
+    return {
+      shouldAdvance: true,
+      targetDate: getNextSchoolDay(now),
+      label: 'Week-end · Affichage de lundi',
+    };
   } else if (weekItems.length > 0 && now.getHours() >= 14) {
-    const nextDay = getNextSchoolDay(now);
+    const nextDay = getNextSchoolDay(now, weekItems);
     const dayName = nextDay.toLocaleDateString('fr-FR', { weekday: 'long' });
     return {
       shouldAdvance: true,
@@ -278,11 +260,6 @@ export function isFrenchPublicHoliday(date: Date): boolean {
 
   // Movable Easter-based French public holidays
   const easter = getEasterSunday(y);
-  const addDays = (base: Date, offset: number) => {
-    const res = new Date(base);
-    res.setDate(base.getDate() + offset);
-    return res;
-  };
   const movable = [
     addDays(easter, 1),  // Lundi de Pâques
     addDays(easter, 39), // Jeudi de l'Ascension
@@ -377,8 +354,18 @@ export function formatLastSync(iso?: string | null): string {
   const now = new Date();
   const timeStr = `${String(d.getHours()).padStart(2, '0')}h${String(d.getMinutes()).padStart(2, '0')}`;
   if (isSameDay(d, now)) return `aujourd'hui à ${timeStr}`;
-  const yest = new Date(now);
-  yest.setDate(now.getDate() - 1);
-  if (isSameDay(d, yest)) return `hier à ${timeStr}`;
+  if (isSameDay(d, addDays(now, -1))) return `hier à ${timeStr}`;
   return `${d.toLocaleDateString('fr-FR', { day: 'numeric', month: 'short' })} à ${timeStr}`;
+}
+
+/** Semaine en cours : le menu du jour en premier, les jours déjà passés à part. */
+export function splitPastDays<T extends { date: string }>(
+  days: T[],
+  now: Date = new Date()
+): { past: T[]; upcoming: T[] } {
+  const today = startOfDay(now).getTime();
+  const past = days.filter((d) => new Date(d.date).getTime() < today);
+  // Une semaine entièrement passée a été choisie exprès : tout montrer
+  if (past.length === days.length) return { past: [], upcoming: days };
+  return { past, upcoming: days.filter((d) => !past.includes(d)) };
 }

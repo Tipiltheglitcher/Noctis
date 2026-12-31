@@ -57,7 +57,7 @@ export const RightToDisconnectNote: React.FC<RightToDisconnectNoteProps> = ({
             <Info className="w-3.5 h-3.5" />
           </div>
           <p className="text-[12.5px] text-sky-100/90">
-            Vous êtes actuellement dans une plage horaire où{' '}
+            Tu es actuellement dans une plage horaire où{' '}
             <strong className="font-semibold text-white">
               certaines informations sont masquées
             </strong>{' '}

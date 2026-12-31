@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Palette,
   Bell,
@@ -40,11 +40,14 @@ interface SettingsViewProps {
   settings: AppSettings;
   appVersion: string;
   checkingUpdate: boolean;
-  updateFeedback: string | null;
+  updateFeedback: { text: string; isError: boolean } | null;
   onCheckUpdates: () => void;
   onUpdateSettings: (partial: Partial<AppSettings>) => void;
   onLogout: () => void;
 }
+
+/** L'interface est partagée avec Noctis Web, où ces réglages propres à Windows n'existent pas. */
+const IS_DESKTOP = navigator.userAgent.includes('Electron');
 
 const BACKGROUNDS: Array<{ id: BackgroundTheme; name: string; swatch: string; desc: string }> = [
   { id: 'obsidian', name: 'Obsidian', swatch: '#060608', desc: 'Noir profond' },
@@ -81,6 +84,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const widgets = {
     ...DEFAULT_APP_SETTINGS.dashboardWidgets!,
     ...(settings.dashboardWidgets ?? {}),
+  };
+
+  // Brouillon : un code incomplet (« #8B ») ne doit pas remplacer la couleur en cours
+  const [hexDraft, setHexDraft] = useState(accentHex);
+  useEffect(() => setHexDraft(accentHex), [accentHex]);
+  const handleHexChange = (raw: string) => {
+    const value = raw.startsWith('#') ? raw : `#${raw}`;
+    setHexDraft(value);
+    if (/^#[0-9a-f]{6}$/i.test(value)) onUpdateSettings({ accent: 'custom', customAccentHex: value });
   };
 
   const toggleWidget = (key: keyof typeof widgets) => {
@@ -223,12 +235,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             <label className="relative cursor-pointer flex items-center gap-2 px-3 py-1.5 rounded-xl bg-white/[0.06] hover:bg-white/[0.1] border border-white/[0.1] text-xs font-semibold text-white">
               <span
                 className="w-4 h-4 rounded-full border border-white/25"
-                style={{ backgroundColor: settings.customAccentHex || accentHex }}
+                style={{ backgroundColor: accentHex }}
               />
               <span>Choisir</span>
               <input
                 type="color"
-                value={settings.customAccentHex || accentHex}
+                value={accentHex}
                 onChange={(e) =>
                   onUpdateSettings({ accent: 'custom', customAccentHex: e.target.value })
                 }
@@ -237,15 +249,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </label>
             <input
               type="text"
-              value={settings.customAccentHex || accentHex}
+              value={hexDraft}
               maxLength={7}
-              onChange={(e) => {
-                const v = e.target.value;
-                onUpdateSettings({
-                  accent: 'custom',
-                  customAccentHex: v.startsWith('#') ? v : `#${v}`,
-                });
-              }}
+              spellCheck={false}
+              aria-label="Code couleur hexadécimal"
+              onChange={(e) => handleHexChange(e.target.value)}
+              onBlur={() => setHexDraft(accentHex)}
               className="w-24 px-2.5 py-1.5 rounded-xl bg-[#09090F] border border-white/[0.1] text-xs font-mono text-zinc-200 text-center focus:border-accent/60 focus:outline-none"
             />
           </div>
@@ -614,13 +623,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
       {/* 6. NOTIFICATIONS & REFRESH */}
       <section className="rounded-2xl bg-[#0D0D13] border border-white/[0.06] divide-y divide-white/[0.06]">
+        {IS_DESKTOP && (
         <div className="p-5 flex items-center justify-between gap-4">
           <div className="flex items-start gap-3">
             <Bell className="w-4 h-4 text-accent mt-0.5 shrink-0" />
             <div>
               <div className="text-sm font-semibold text-white">Notifications Windows</div>
               <div className="text-xs text-zinc-400 mt-0.5">
-                Recevez une alerte lors d'une nouvelle note ou d'un cours annulé.
+                Reçois une alerte lors d'une nouvelle note ou d'un cours annulé.
               </div>
             </div>
           </div>
@@ -632,7 +642,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   'Les notifications Windows fonctionnent parfaitement !'
                 )
               }
-              className="px-3 py-1.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] text-xs text-zinc-300 transition-colors"
+              disabled={!settings.notificationsEnabled}
+              title={settings.notificationsEnabled ? undefined : 'Active d’abord les notifications'}
+              className="px-3 py-1.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] text-xs text-zinc-300 transition-colors disabled:opacity-40"
             >
               Tester
             </button>
@@ -652,6 +664,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </button>
           </div>
         </div>
+        )}
 
         <div className="p-5 flex items-center justify-between gap-4">
           <div className="flex items-start gap-3">
@@ -681,12 +694,23 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           <div className="flex items-start gap-3">
             <Sliders className="w-4 h-4 text-accent mt-0.5 shrink-0" />
             <div>
-              <div className="text-sm font-semibold text-white">Mises à jour Noctis (v{appVersion})</div>
+              <div className="text-sm font-semibold text-white">
+                {IS_DESKTOP ? 'Mises à jour Noctis' : 'Noctis Web'}
+                {appVersion && ` (v${appVersion})`}
+              </div>
               <div className="text-xs text-zinc-400 mt-0.5">
-                Vérification automatique sur GitHub Releases à chaque démarrage.
+                {IS_DESKTOP
+                  ? 'Vérification automatique sur GitHub Releases à chaque démarrage.'
+                  : 'Toujours à jour. Les applications PC et Android ajoutent la connexion ENT et le mode hors ligne.'}
               </div>
               {updateFeedback && (
-                <div className="text-xs text-emerald-300 mt-1.5">{updateFeedback}</div>
+                <div
+                  className={`text-xs mt-1.5 ${
+                    updateFeedback.isError ? 'text-amber-300' : 'text-emerald-300'
+                  }`}
+                >
+                  {updateFeedback.text}
+                </div>
               )}
             </div>
           </div>
@@ -700,7 +724,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             ) : (
               <DownloadCloud className="w-3.5 h-3.5" />
             )}
-            <span>Vérifier</span>
+            <span>{IS_DESKTOP ? 'Vérifier' : 'Télécharger'}</span>
           </button>
         </div>
       </section>
@@ -734,7 +758,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
         <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-white/[0.06]">
           <p className="text-[11.5px] text-zinc-500">
-            Session chiffrée localement via Windows DPAPI. Aucune donnée envoyée à un serveur tiers.
+            {IS_DESKTOP
+              ? 'Session et données hors ligne chiffrées sur cet ordinateur (Windows DPAPI). Aucune donnée envoyée à un serveur tiers.'
+              : 'Aucun mot de passe enregistré. Seul un jeton de reconnexion est gardé dans ce navigateur si tu l’as demandé.'}
           </p>
           <button
             onClick={onLogout}

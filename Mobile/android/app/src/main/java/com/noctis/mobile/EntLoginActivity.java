@@ -13,6 +13,7 @@ import android.view.ViewGroup;
 import android.webkit.CookieManager;
 import android.webkit.JavascriptInterface;
 import android.webkit.WebChromeClient;
+import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
@@ -20,15 +21,17 @@ import android.webkit.WebViewClient;
 import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.TextView;
+import androidx.activity.OnBackPressedCallback;
 import androidx.appcompat.app.AppCompatActivity;
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
 import java.net.HttpURLConnection;
 import java.net.URL;
-import java.net.URLDecoder;
+import java.nio.charset.StandardCharsets;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.json.JSONObject;
@@ -44,8 +47,6 @@ public class EntLoginActivity extends AppCompatActivity {
     public static final String RESULT_DEVICE_UUID = "deviceUUID";
 
     private static final String MOBILE_UA =
-        "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36";
-    private static final String DESKTOP_UA =
         "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36";
     private static final String INFO_MOBILE_QUERY =
         "/InfoMobileApp.json?id=0D264427-EEFC-4810-A9E9-346942A862A4";
@@ -87,22 +88,19 @@ public class EntLoginActivity extends AppCompatActivity {
         topBar.setOrientation(LinearLayout.HORIZONTAL);
         topBar.setGravity(Gravity.CENTER_VERTICAL);
         topBar.setBackgroundColor(Color.parseColor("#0B0B10"));
-        topBar.setPadding(24, 36, 24, 24);
+        topBar.setPadding(dp(16), dp(6), dp(8), dp(6));
 
         Button closeBtn = new Button(this);
         closeBtn.setText("Annuler");
         closeBtn.setTextColor(Color.parseColor("#D4D4DC"));
         closeBtn.setBackgroundColor(Color.TRANSPARENT);
         closeBtn.setAllCaps(false);
-        closeBtn.setOnClickListener(v -> {
-            setResult(Activity.RESULT_CANCELED);
-            finish();
-        });
+        closeBtn.setOnClickListener(v -> closeWith(Activity.RESULT_CANCELED, null));
 
         statusText = new TextView(this);
         statusText.setTextColor(Color.parseColor("#F4F4F6"));
         statusText.setTextSize(14f);
-        statusText.setPadding(16, 0, 8, 0);
+        statusText.setPadding(0, 0, dp(8), 0);
         statusText.setText(schoolName != null && !schoolName.isEmpty() ? schoolName : "Connexion Lycée Connecté");
         LinearLayout.LayoutParams tvParams = new LinearLayout.LayoutParams(
             0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
@@ -136,6 +134,18 @@ public class EntLoginActivity extends AppCompatActivity {
         settings.setUserAgentString(MOBILE_UA);
         settings.setSupportMultipleWindows(false);
 
+        // Retour : page précédente de l'ENT, et fermeture seulement une fois revenu au début
+        getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
+            @Override
+            public void handleOnBackPressed() {
+                if (webView.canGoBack()) {
+                    webView.goBack();
+                } else {
+                    closeWith(Activity.RESULT_CANCELED, null);
+                }
+            }
+        });
+
         webView.addJavascriptInterface(new AndroidBridge(), "__noctisAndroidBridge");
         webView.setWebChromeClient(new WebChromeClient());
         webView.setWebViewClient(new WebViewClient() {
@@ -153,6 +163,14 @@ public class EntLoginActivity extends AppCompatActivity {
                     }
                 }
                 return false;
+            }
+
+            @Override
+            public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
+                super.onReceivedError(view, request, error);
+                if (request.isForMainFrame() && !settled) {
+                    updateStatus("Page inaccessible : vérifie ta connexion internet");
+                }
             }
 
             @Override
@@ -207,12 +225,33 @@ public class EntLoginActivity extends AppCompatActivity {
             launchMobileHandshake(pronoteBaseUrl);
         } else if ("lyceeconnecte-direct".equals(mode)) {
             updateStatus("Connexion Lycée Connecté…");
-            webView.getSettings().setUserAgentString(DESKTOP_UA);
             webView.loadUrl(LYCEE_CONNECTE_DIRECT);
         } else {
             updateStatus("Connexion ÉduConnect (Lycée Connecté)…");
-            webView.getSettings().setUserAgentString(DESKTOP_UA);
             webView.loadUrl(LYCEE_CONNECTE_EDUCONNECT);
+        }
+    }
+
+    private int dp(int value) {
+        return Math.round(value * getResources().getDisplayMetrics().density);
+    }
+
+    /** Referme l'écran sans laisser la session ENT de l'élève ouverte sur le téléphone. */
+    private void closeWith(int resultCode, Intent data) {
+        settled = true;
+        webView.stopLoading();
+        CookieManager.getInstance().removeAllCookies(null);
+        CookieManager.getInstance().flush();
+        setResult(resultCode, data);
+        finish();
+    }
+
+    /** L'écran peut se fermer pendant une détection : la tâche est alors simplement ignorée. */
+    private void runInBackground(Runnable task) {
+        try {
+            executor.execute(task);
+        } catch (RejectedExecutionException ignored) {
+            // Écran déjà refermé
         }
     }
 
@@ -245,20 +284,26 @@ public class EntLoginActivity extends AppCompatActivity {
                 || host.contains("nouvelle-aquitaine.fr") || host.contains("education.gouv.fr")) {
                 return null;
             }
-            String scheme = uri.getScheme() != null ? uri.getScheme() : "https";
+            String origin = originOf(uri);
             String path = uri.getPath() != null ? uri.getPath() : "";
             Pattern pat = Pattern.compile("^(.*?/pronote)(?:/|$)", Pattern.CASE_INSENSITIVE);
             Matcher m = pat.matcher(path);
             if (m.find()) {
-                return scheme + "://" + uri.getHost() + m.group(1);
+                return origin + m.group(1);
             }
             if (host.contains("index-education.net")) {
-                return scheme + "://" + uri.getHost() + "/pronote";
+                return origin + "/pronote";
             }
             return null;
         } catch (Exception e) {
             return null;
         }
+    }
+
+    /** Port compris : certains établissements hébergent PRONOTE sur un port particulier. */
+    private static String originOf(Uri uri) {
+        String scheme = uri.getScheme() != null ? uri.getScheme() : "https";
+        return scheme + "://" + uri.getHost() + (uri.getPort() != -1 ? ":" + uri.getPort() : "");
     }
 
     private boolean isAuthenticatedLyceeConnecteUrl(String rawUrl) {
@@ -283,7 +328,9 @@ public class EntLoginActivity extends AppCompatActivity {
             conn.setConnectTimeout(8000);
             conn.setReadTimeout(8000);
             if (conn.getResponseCode() != 200) return null;
-            BufferedReader br = new BufferedReader(new InputStreamReader(conn.getInputStream()));
+            BufferedReader br = new BufferedReader(
+                new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8)
+            );
             StringBuilder sb = new StringBuilder();
             String line;
             while ((line = br.readLine()) != null) sb.append(line);
@@ -304,7 +351,7 @@ public class EntLoginActivity extends AppCompatActivity {
         pronoteBaseUrl = cleaned;
         updateStatus("PRONOTE détecté — connexion…");
 
-        executor.execute(() -> {
+        runInBackground(() -> {
             String jetonCas = null;
             JSONObject info = fetchInfoMobile(cleaned);
             if (info != null) {
@@ -316,10 +363,9 @@ public class EntLoginActivity extends AppCompatActivity {
             }
             final String finalJeton = jetonCas;
             mainHandler.post(() -> {
-                if (settled || isFinishing()) return;
+                if (settled || isFinishing() || isDestroyed()) return;
                 CookieManager cm = CookieManager.getInstance();
-                Uri parsed = Uri.parse(cleaned);
-                String origin = parsed.getScheme() + "://" + parsed.getHost();
+                String origin = originOf(Uri.parse(cleaned));
                 if (finalJeton != null) {
                     cm.setCookie(origin, "appliMobile=; Max-Age=0; Path=/");
                     cm.setCookie(origin, "validationAppliMobile=" + finalJeton + "; Path=/; Secure; SameSite=None");
@@ -330,7 +376,6 @@ public class EntLoginActivity extends AppCompatActivity {
                     cm.setCookie(origin, "ielang=1036; Path=/; Secure; SameSite=None");
                 }
                 cm.flush();
-                webView.getSettings().setUserAgentString(MOBILE_UA);
                 launchingMobile = false;
                 webView.loadUrl(cleaned + "/mobile.eleve.html?fd=1");
             });
@@ -418,13 +463,13 @@ public class EntLoginActivity extends AppCompatActivity {
             if (resolved == null) return;
             settled = true;
             mainHandler.post(() -> {
+                if (isFinishing() || isDestroyed()) return;
                 Intent data = new Intent();
                 data.putExtra(RESULT_URL, resolved);
                 data.putExtra(RESULT_USERNAME, login);
                 data.putExtra(RESULT_TOKEN, mdp);
                 data.putExtra(RESULT_DEVICE_UUID, deviceUUID);
-                setResult(Activity.RESULT_OK, data);
-                finish();
+                closeWith(Activity.RESULT_OK, data);
             });
         }
 
@@ -441,7 +486,7 @@ public class EntLoginActivity extends AppCompatActivity {
         public void onUais(String csv) {
             if (settled || pronoteBaseUrl != null || csv == null) return;
             String[] parts = csv.split(",");
-            executor.execute(() -> {
+            runInBackground(() -> {
                 for (String raw : parts) {
                     String uai = raw.trim().toLowerCase();
                     if (!uai.matches("^\\d{7}[a-z]$")) continue;
@@ -457,10 +502,12 @@ public class EntLoginActivity extends AppCompatActivity {
 
     @Override
     protected void onDestroy() {
-        super.onDestroy();
         executor.shutdownNow();
+        mainHandler.removeCallbacksAndMessages(null);
         if (webView != null) {
+            ((ViewGroup) webView.getParent()).removeView(webView);
             webView.destroy();
         }
+        super.onDestroy();
     }
 }
